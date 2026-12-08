@@ -796,6 +796,244 @@ class TarotServerTest(unittest.TestCase):
             detail["interpretations"][0]["review"]["privacyConfirmed"]
         )
 
+    def test_static_path_allowlist_blocks_sensitive_files(self):
+        for allowed in (
+            "/Three.html",
+            "/admin.html",
+            "/telemetry.html",
+            "/js/main.js",
+            "/css/tokens.css",
+            "/image2/00.jpg",
+            "/assets/textures/velvet-table.png",
+            "/docs/demo/akashic-tour-poster.jpg",
+        ):
+            with self.subTest(allowed=allowed):
+                self.assertTrue(server.is_allowed_static_path(allowed))
+
+        for blocked in (
+            "/data/tarot.sqlite3",
+            "/server.py",
+            "/.git/HEAD",
+            "/.env",
+            "/output/doc/resume.pdf",
+            "/tmp/pdfs/resume_page_1.png",
+            "/js/../data/tarot.sqlite3",
+            "/js/",
+            "/css/..%2Fserver.py",
+            "/tests/test_server.py",
+        ):
+            with self.subTest(blocked=blocked):
+                self.assertFalse(server.is_allowed_static_path(blocked))
+
+    def test_cors_origin_allows_localhost_only(self):
+        for allowed in (
+            "http://localhost:8080",
+            "http://127.0.0.1:5173",
+            "http://[::1]:3000",
+            "https://localhost",
+        ):
+            with self.subTest(allowed=allowed):
+                self.assertEqual(server.resolve_cors_origin(allowed), allowed)
+
+        for blocked in (
+            None,
+            "",
+            "null",
+            "https://evil.example",
+            "http://localhost.evil.example",
+            "http://evil.example?http://localhost",
+            "file://localhost",
+        ):
+            with self.subTest(blocked=blocked):
+                self.assertIsNone(server.resolve_cors_origin(blocked))
+
+    def test_sqlite_uses_wal_mode(self):
+        conn = server.get_connection()
+        try:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(str(mode).lower(), "wal")
+
+    def test_cli_args_default_and_port_override(self):
+        parsed = server.parse_cli_args(["--port", "9090", "--host", "127.0.0.1"])
+        self.assertEqual(parsed.port, 9090)
+        self.assertEqual(parsed.host, "127.0.0.1")
+
+    def test_http_server_routes_rag_build_and_enforces_security(self):
+        import http.client
+        import threading
+        from unittest import mock
+
+        class QuietHandler(server.TarotRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        def req(method, path, headers=None, body=b""):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request(method, path, body=body, headers=headers or {})
+                resp = conn.getresponse()
+                return resp.status, dict(resp.getheaders()), resp.read()
+            finally:
+                conn.close()
+
+        # Root redirects to /Three.html instead of exposing directory listing
+        status, headers, _ = req("GET", "/")
+        self.assertEqual(status, 302)
+        self.assertEqual(headers.get("Location"), "/Three.html")
+
+        # Sensitive files and directories are blocked
+        for blocked in ("/data/tarot.sqlite3", "/server.py", "/.git/HEAD", "/js/"):
+            status, _, _ = req("GET", blocked)
+            self.assertEqual(status, 404, f"{blocked} should be blocked")
+
+        # Public page is served
+        status, _, body = req("GET", "/Three.html")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Akashic Tarot", body)
+
+        # CORS blocks untrusted external Origin and reflects localhost Origin
+        status, headers, _ = req(
+            "GET", "/api/health", headers={"Origin": "https://evil.example"}
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
+
+        status, headers, _ = req(
+            "GET", "/api/health", headers={"Origin": "http://localhost:3000"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            headers.get("Access-Control-Allow-Origin"), "http://localhost:3000"
+        )
+
+        # POST /api/interpret/rag-build reaches handle_api_request instead of
+        # being hijacked by the streaming reading_id handler
+        fake_stats = {"corpus_sig": "abc", "model": "nomic-embed-text", "total": 156, "embedded": 0, "skipped": 156}
+        with mock.patch.object(server, "interpret_rag_build", return_value=fake_stats):
+            status, _, body = req(
+                "POST",
+                "/api/interpret/rag-build",
+                headers={"Content-Length": "0"},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), fake_stats)
+
+    def test_http_static_gzip_etag_304_and_cache_control(self):
+        import gzip
+        import http.client
+        import threading
+
+        class QuietHandler(server.TarotRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(conn.close)
+
+        # Static JS returns gzipped bytes + ETag + Cache-Control + Vary
+        conn.request("GET", "/js/consultation_flow.js", headers={"Accept-Encoding": "gzip"})
+        resp = conn.getresponse()
+        body = resp.read()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Content-Encoding"), "gzip")
+        self.assertIn("Accept-Encoding", resp.getheader("Vary") or "")
+        self.assertIn("must-revalidate", resp.getheader("Cache-Control") or "")
+        etag = resp.getheader("ETag")
+        self.assertTrue(etag)
+        raw_disk = (server.ROOT_DIR / "js" / "consultation_flow.js").read_bytes()
+        self.assertLess(len(body), len(raw_disk) // 3)
+        self.assertEqual(gzip.decompress(body), raw_disk)
+
+        # Conditional If-None-Match returns 304 Not Modified with 0 bytes over the wire
+        conn.request(
+            "GET",
+            "/js/consultation_flow.js",
+            headers={"Accept-Encoding": "gzip", "If-None-Match": etag},
+        )
+        resp_304 = conn.getresponse()
+        body_304 = resp_304.read()
+        self.assertEqual(resp_304.status, 304)
+        self.assertEqual(body_304, b"")
+
+        # Image asset gets long-lived Cache-Control and stays uncompressed
+        conn.request("GET", "/image2/00.jpg", headers={"Accept-Encoding": "gzip"})
+        resp_img = conn.getresponse()
+        resp_img.read()
+        self.assertEqual(resp_img.status, 200)
+        self.assertIsNone(resp_img.getheader("Content-Encoding"))
+        self.assertIn("max-age=86400", resp_img.getheader("Cache-Control") or "")
+
+    def test_api_read_cache_invalidates_on_write_and_batch_loads_reviews(self):
+        # Prime empty readings cache
+        s1, _, b1 = self.request_json("GET", "/api/readings?limit=20")
+        self.assertEqual(s1, 200)
+        self.assertEqual(json.loads(b1), [])
+
+        # Write via POST must invalidate read cache immediately
+        status, _, body = self.request_json(
+            "POST", "/api/consultations", self.manual_consultation_payload()
+        )
+        self.assertEqual(status, 201)
+        created = json.loads(body)
+
+        s2, _, b2 = self.request_json("GET", "/api/readings?limit=20")
+        self.assertEqual(s2, 200)
+        self.assertEqual(len(json.loads(b2)), 1)
+
+        # Attach multiple interpretations + reviews via direct DB connection
+        # and verify consultation detail batch-loads all reviews and reflects out-of-band writes.
+        with server.closing(server.get_connection()) as conn:
+            for idx in range(3):
+                iid = interpret_service.save_interpretation(
+                    conn,
+                    reading_id=created["readingId"],
+                    model="ollama:qwen2.5:7b",
+                    style="traditional",
+                    language="zh",
+                    content=f"解读版本 {idx}",
+                    prompt_hash=f"h{idx}",
+                    duration_ms=100,
+                    created_at=f"2026-12-08T10:0{idx}:00+00:00",
+                )
+                if idx != 1:
+                    consultation_service.upsert_review(
+                        conn,
+                        interpretation_id=iid,
+                        payload={
+                            "verdict": "accepted",
+                            "rating": 4 + (idx == 2),
+                            "issueTags": [],
+                            "reviewNote": f"note-{idx}",
+                            "privacyConfirmed": True,
+                        },
+                        reviewed_at=f"2026-12-08T11:0{idx}:00+00:00",
+                    )
+
+        ds, _, db = self.request_json("GET", f"/api/consultations/{created['id']}")
+        self.assertEqual(ds, 200)
+        detail = json.loads(db)
+        self.assertEqual(len(detail["interpretations"]), 3)
+        by_content = {item["content"]: item["review"] for item in detail["interpretations"]}
+        self.assertEqual(by_content["解读版本 0"]["reviewNote"], "note-0")
+        self.assertIsNone(by_content["解读版本 1"])
+        self.assertEqual(by_content["解读版本 2"]["reviewNote"], "note-2")
+
 
 if __name__ == "__main__":
     unittest.main()

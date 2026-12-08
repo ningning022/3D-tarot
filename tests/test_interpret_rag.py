@@ -154,6 +154,66 @@ class TestBuildIndex(unittest.TestCase):
         self.assertEqual(stats["skipped"], 156)
         self.assertEqual(calls[0], 0)
 
+    def test_batch_embed_reduces_http_round_trips(self):
+        http_calls = [0]
+        batch_sizes: list[int] = []
+        vec = fake_vector(0.5)
+
+        def fake_urlopen(req, timeout=30):
+            http_calls[0] += 1
+            payload = json.loads(req.data.decode("utf-8"))
+            inp = payload["input"]
+            batch_sizes.append(len(inp) if isinstance(inp, list) else 1)
+            embs = [vec for _ in (inp if isinstance(inp, list) else [inp])]
+            raw = json.dumps({"embeddings": embs}).encode("utf-8")
+            resp = mock.MagicMock()
+            resp.read.return_value = raw
+            resp.__enter__ = lambda s: s
+            resp.__exit__ = lambda *a: None
+            return resp
+
+        with mock.patch.object(interpret_rag.urllib.request, "urlopen", side_effect=fake_urlopen):
+            stats = interpret_rag.build_index(self.conn, batch_size=32)
+
+        self.assertEqual(stats["embedded"], 156)
+        self.assertEqual(http_calls[0], 5)  # ceil(156 / 32) == 5
+        self.assertEqual(sum(batch_sizes), 156)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM corpus_embeddings").fetchone()[0],
+            156,
+        )
+
+    def test_query_embedding_lru_cache_deduplicates_http_calls(self):
+        interpret_rag.clear_caches()
+        vec = fake_vector(0.77)
+        http_calls = [0]
+
+        def fake_urlopen(req, timeout=30):
+            http_calls[0] += 1
+            payload = json.loads(req.data.decode("utf-8"))
+            inp = payload["input"]
+            embs = [vec for _ in (inp if isinstance(inp, list) else [inp])]
+            raw = json.dumps({"embeddings": embs}).encode("utf-8")
+            resp = mock.MagicMock()
+            resp.read.return_value = raw
+            resp.__enter__ = lambda s: s
+            resp.__exit__ = lambda *a: None
+            return resp
+
+        with mock.patch.object(interpret_rag.urllib.request, "urlopen", side_effect=fake_urlopen):
+            interpret_rag.build_index(self.conn, batch_size=64)
+            http_calls[0] = 0
+            cards = [{"card_id": 0, "is_reversed": False}, {"card_id": 77, "is_reversed": False}]
+            for _ in range(5):
+                res = interpret_rag.retrieve_for_cards(self.conn, cards=cards, question="事业方向？")
+                self.assertEqual(len(res), 2)
+            self.assertEqual(http_calls[0], 1)
+
+            interpret_rag.clear_caches()
+            interpret_rag.retrieve_for_cards(self.conn, cards=cards, question="事业方向？")
+            self.assertEqual(http_calls[0], 2)
+        interpret_rag.clear_caches()
+
 
 # ── Retrieval ──────────────────────────────────────────────
 

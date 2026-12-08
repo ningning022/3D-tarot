@@ -429,15 +429,7 @@ def upsert_review(
     return review
 
 
-def load_review(
-    conn: sqlite3.Connection, interpretation_id: int
-) -> dict | None:
-    row = conn.execute(
-        "SELECT * FROM interpretation_reviews WHERE interpretation_id = ?",
-        (interpretation_id,),
-    ).fetchone()
-    if row is None:
-        return None
+def _row_to_review(row: sqlite3.Row) -> dict:
     return {
         "id": row["id"],
         "interpretationId": row["interpretation_id"],
@@ -450,3 +442,30 @@ def load_review(
         "reviewedAt": row["reviewed_at"],
         "updatedAt": row["updated_at"],
     }
+
+
+def load_review(
+    conn: sqlite3.Connection, interpretation_id: int
+) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM interpretation_reviews WHERE interpretation_id = ?",
+        (interpretation_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return _row_to_review(row)
+
+
+def load_reviews_for_interpretations(
+    conn: sqlite3.Connection, interpretation_ids: list[int]
+) -> dict[int, dict]:
+    """Batch-load reviews keyed by interpretation_id (eliminates N+1 queries)."""
+    if not interpretation_ids:
+        return {}
+    placeholders = ",".join("?" for _ in interpretation_ids)
+    rows = conn.execute(
+        f"SELECT * FROM interpretation_reviews "
+        f"WHERE interpretation_id IN ({placeholders})",
+        interpretation_ids,
+    ).fetchall()
+    return {int(row["interpretation_id"]): _row_to_review(row) for row in rows}

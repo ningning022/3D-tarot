@@ -304,6 +304,55 @@ class TestHelperSteps(unittest.TestCase):
         self.assertEqual(step.output["length"], len("过去你曾选择独处..."))
         self.assertEqual(step.output["prompt_hash"], "abcdef1234567890")
 
+    def test_revise_and_fallback_step_shapes(self):
+        rstep = interpret_agent.revise_step(
+            model="ollama:qwen2.5:7b",
+            duration_ms=4200,
+            attempt=2,
+            reasons=["mind_reading", "slop_phrase"],
+            answer="修订后的自然散文。",
+            prompt_hash="1234567890abcdef",
+        )
+        self.assertEqual(rstep.step, "revise")
+        self.assertTrue(rstep.ok)
+        self.assertEqual(rstep.output["attempt"], 2)
+        self.assertEqual(rstep.output["reasons"], ["mind_reading", "slop_phrase"])
+
+        fstep = interpret_agent.fallback_step(
+            from_backend="ollama:qwen2.5:7b",
+            to_backend="openrouter:qwen/qwen-2.5-72b-instruct",
+            duration_ms=0,
+            reason="connection refused",
+        )
+        self.assertEqual(fstep.step, "fallback")
+        self.assertEqual(fstep.output["from"], "ollama:qwen2.5:7b")
+        self.assertEqual(fstep.output["to"], "openrouter:qwen/qwen-2.5-72b-instruct")
+
+    def test_should_retry_critique_policy(self):
+        # Safety violation triggers retry even with high score & needs_retry=False
+        retry, issues, reason = interpret_agent.should_retry_critique(
+            {"score": 8, "issues": ["mind_reading"], "needs_retry": False}
+        )
+        self.assertTrue(retry)
+        self.assertIn("mind_reading", issues)
+        self.assertTrue(reason.startswith("safety_violation:"))
+
+        # Deterministic slop hit triggers retry even with empty critique
+        retry, issues, reason = interpret_agent.should_retry_critique(
+            {}, slop_hits=[r"重要的是"]
+        )
+        self.assertTrue(retry)
+        self.assertIn("slop_phrase", issues)
+        self.assertEqual(reason, "slop_detected")
+
+        # Clean high-score critique passes
+        retry, issues, reason = interpret_agent.should_retry_critique(
+            {"score": 8, "issues": [], "needs_retry": False}
+        )
+        self.assertFalse(retry)
+        self.assertEqual(issues, [])
+        self.assertEqual(reason, "passed")
+
 
 # ── JSON-mode call output extraction ──────────────────────────
 
@@ -353,6 +402,40 @@ class TestCallOllamaJson(unittest.TestCase):
                     [{"role": "user", "content": "q"}],
                     model="m", url="http://x", num_predict=64,
                 )
+
+    def test_classify_lru_cache_deduplicates_identical_questions(self):
+        interpret_agent.clear_classify_cache()
+        body = json.dumps({
+            "message": {"content": '{"topic":"career","intent":"decision","tone":"curious"}'}
+        }).encode("utf-8")
+        calls = [0]
+
+        def fake_post(url, body_dict, *, timeout):
+            calls[0] += 1
+            fake_resp = mock.MagicMock()
+            fake_resp.read.return_value = body
+            fake_resp.__enter__ = lambda s: s
+            fake_resp.__exit__ = lambda *a: None
+            return fake_resp
+
+        with mock.patch.object(interpret_agent, "_utf8_post_json", side_effect=fake_post):
+            step1, out1 = interpret_agent.classify(
+                "我该换工作吗？", model="qwen2.5:7b", url="http://localhost:11434", language="zh"
+            )
+            step2, out2 = interpret_agent.classify(
+                "  我该换工作吗？ ", model="qwen2.5:7b", url="http://localhost:11434", language="zh"
+            )
+            self.assertEqual(calls[0], 1)
+            self.assertTrue(step1.ok and step2.ok)
+            self.assertEqual(out1, out2)
+            self.assertEqual(step2.duration_ms, 0)
+
+            interpret_agent.clear_classify_cache()
+            interpret_agent.classify(
+                "我该换工作吗？", model="qwen2.5:7b", url="http://localhost:11434", language="zh"
+            )
+            self.assertEqual(calls[0], 2)
+        interpret_agent.clear_classify_cache()
 
 
 if __name__ == "__main__":

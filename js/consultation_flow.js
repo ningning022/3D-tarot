@@ -386,6 +386,10 @@
                 error.code = event.error;
                 throw error;
             }
+            if (event && event.reset) {
+                content = '';
+                continue;
+            }
             if (event && event.chunk != null) {
                 content += String(event.chunk);
             }
@@ -1369,7 +1373,29 @@
                 browserDeps(),
                 event => {
                     if (token !== flowEpoch) return;
-                    if (!event || event.chunk == null) return;
+                    if (!event) return;
+                    if (event.reset) {
+                        streamContent = '';
+                        const streamNode = phase === 'generating' && root.document
+                            ? root.document.getElementById('consultation-generation-stream-result')
+                            : null;
+                        if (streamNode) streamNode.textContent = '';
+                        setStatus('审查发现可优化项，正在输出修正版…', false);
+                        return;
+                    }
+                    if (event.stage === 'critique') {
+                        setStatus('正在自检解读质量与边界…', false);
+                        return;
+                    }
+                    if (event.stage === 'revise') {
+                        setStatus('正在根据自检结果自动优化解读…', false);
+                        return;
+                    }
+                    if (event.stage === 'fallback') {
+                        setStatus('已自动切换回退路径，继续生成…', false);
+                        return;
+                    }
+                    if (event.chunk == null) return;
                     streamContent += String(event.chunk);
                     const streamNode = phase === 'generating' && root.document
                         ? root.document.getElementById('consultation-generation-stream-result')

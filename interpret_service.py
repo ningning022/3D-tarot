@@ -14,9 +14,11 @@ the project's no-dependency philosophy).
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import sqlite3
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -29,6 +31,7 @@ from interpret_prompts import (
     DEFAULT_STYLE,
     STYLES,
     build_messages,
+    build_revision_messages,
     detect_slop,
 )
 import interpret_agent
@@ -45,7 +48,31 @@ DEFAULT_NUM_PREDICT = 600  # cap output tokens (Chinese ~300-500 chars target)
 DEFAULT_TEMPERATURE = 0.78  # warm enough for prose, not chaos
 
 OLLAMA_HEALTH_TIMEOUT_S = 5   # /api/tags can take ~2s when models are loaded; 2s was race-y
+OLLAMA_HEALTH_CACHE_TTL_S = 15.0
 OLLAMA_GENERATE_TIMEOUT_S = 180
+
+_HEALTH_CACHE_LOCK = threading.Lock()
+_HEALTH_CACHE: dict[tuple[str, str], tuple[float, dict[str, str]]] = {}
+
+_AGENT_EXECUTOR_LOCK = threading.Lock()
+_AGENT_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+
+
+def _get_agent_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _AGENT_EXECUTOR
+    if _AGENT_EXECUTOR is None:
+        with _AGENT_EXECUTOR_LOCK:
+            if _AGENT_EXECUTOR is None:
+                _AGENT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=4, thread_name_prefix="tarot-agent"
+                )
+    return _AGENT_EXECUTOR
+
+
+def clear_health_cache() -> None:
+    """Clear the cached Ollama health probe results."""
+    with _HEALTH_CACHE_LOCK:
+        _HEALTH_CACHE.clear()
 
 
 # ── Exceptions ─────────────────────────────────────────────────
@@ -103,6 +130,8 @@ def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
+    if key in {"ollama_url", "ollama_model", "backend"}:
+        clear_health_cache()
 
 
 def resolve_strategy(settings: dict[str, str]) -> StrategyResult:
@@ -155,14 +184,30 @@ def resolve_strategy(settings: dict[str, str]) -> StrategyResult:
     raise OllamaUnreachable(f"Ollama not reachable at {ollama_url}")
 
 
-def check_ollama_health(url: str, model: str) -> dict[str, str]:
+def check_ollama_health(
+    url: str,
+    model: str,
+    *,
+    use_cache: bool = True,
+) -> dict[str, str]:
     """Probe `${url}/api/tags`. Returns {status, model, message}.
+
+    Results are cached briefly (OLLAMA_HEALTH_CACHE_TTL_S) to avoid paying
+    the ~2s /api/tags round-trip on every back-to-back stream start.
 
     Possible statuses:
       - 'ready'           — server up + requested model installed
       - 'model_missing'   — server up but model not pulled
       - 'down'            — server not reachable
     """
+    cache_key = (url.rstrip("/"), model)
+    now = time.monotonic()
+    if use_cache:
+        with _HEALTH_CACHE_LOCK:
+            cached = _HEALTH_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < OLLAMA_HEALTH_CACHE_TTL_S:
+                return dict(cached[1])
+
     try:
         req = urllib.request.Request(
             f"{url.rstrip('/')}/api/tags",
@@ -171,16 +216,22 @@ def check_ollama_health(url: str, model: str) -> dict[str, str]:
         with urllib.request.urlopen(req, timeout=OLLAMA_HEALTH_TIMEOUT_S) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
-        return {"status": "down", "model": model, "message": str(exc)}
+        result = {"status": "down", "model": model, "message": str(exc)}
+    else:
+        models = {m.get("name") for m in payload.get("models", [])}
+        if model in models:
+            result = {"status": "ready", "model": model, "message": "ok"}
+        else:
+            result = {
+                "status": "model_missing",
+                "model": model,
+                "message": f"installed: {sorted(models) or '(none)'}",
+            }
 
-    models = {m.get("name") for m in payload.get("models", [])}
-    if model in models:
-        return {"status": "ready", "model": model, "message": "ok"}
-    return {
-        "status": "model_missing",
-        "model": model,
-        "message": f"installed: {sorted(models) or '(none)'}",
-    }
+    if use_cache:
+        with _HEALTH_CACHE_LOCK:
+            _HEALTH_CACHE[cache_key] = (time.monotonic(), dict(result))
+    return result
 
 
 # ── HTTP clients (streaming) ──────────────────────────────────
@@ -544,7 +595,457 @@ def _retrieve_chunks(
     return out, duration_ms, rag_status
 
 
-# ── Public orchestration entry-point ───────────────────────────
+# ── Public orchestration entry-points ──────────────────────────
+
+DEFAULT_MAX_AGENT_RETRIES = 1
+
+
+def _openrouter_fallback_strategy(settings: dict[str, str]) -> StrategyResult | None:
+    api_key = settings.get("openrouter_api_key", "").strip()
+    if not api_key:
+        return None
+    return StrategyResult(
+        backend="openrouter",
+        model=settings.get("openrouter_model", DEFAULT_OPENROUTER_MODEL),
+        url=settings.get("openrouter_url", DEFAULT_OPENROUTER_URL),
+        api_key=api_key,
+    )
+
+
+def interpret_reading_events(
+    conn: sqlite3.Connection,
+    *,
+    reading_id: int,
+    cards: list[dict],
+    template_name: str,
+    style: str = DEFAULT_STYLE,
+    language: str = "zh",
+    question: str | None = None,
+    user_context: str | None = None,
+    persist: bool = True,
+    enable_rag: bool = True,
+    enable_agent: bool = True,
+    max_retries: int = DEFAULT_MAX_AGENT_RETRIES,
+    input_snapshot: dict | None = None,
+    prompt_version: str = "legacy-v1",
+    module_overlay: str | None = None,
+    module_payload: dict | None = None,
+    output_contract: str | None = None,
+    module_safety_rules: list[str] | None = None,
+) -> Iterator[dict]:
+    """Full Agent orchestration loop yielding structured SSE-ready events.
+
+    Event shapes:
+      - ``{"stage": "classify"|"retrieve"|"generate"|"critique"|"revise"|"fallback", ...}``
+      - ``{"reset": True, "attempt": int, "issues": list[str], "reason": str}``
+      - ``{"chunk": str}``
+
+    Loop behaviour when ``enable_agent`` is True and ``question`` is given:
+      1. ``classify`` (local Ollama only) → steers RAG focus + prompt lens
+      2. ``retrieve`` → canonical card meanings + optional question re-rank
+      3. ``generate`` (attempt 1, streamed live; automatic in-loop Ollama →
+         OpenRouter runtime fallback if Ollama fails before first token and
+         an OpenRouter key is configured)
+      4. ``critique`` + deterministic ``detect_slop()`` + safety gate
+      5. If revision is required and ``attempt <= max_retries``, build a
+         targeted repair prompt (``build_revision_messages``), stream the
+         revised answer (emitting ``reset: True`` on first token so the UI
+         never blanks out), and re-critique. If revision transport fails
+         before emitting tokens, gracefully fall back to the completed draft 1.
+    """
+    settings = get_settings(conn)
+    strategy = resolve_strategy(settings)
+
+    # Agent mode only kicks in when there's a question to reason about.
+    run_agent = bool(enable_agent and question and question.strip())
+    trace_id = interpret_agent.new_trace_id() if run_agent else None
+    step_index = 0
+
+    def _record(step: interpret_agent.AgentStep) -> None:
+        nonlocal step_index
+        if not run_agent or trace_id is None:
+            return
+        interpret_agent.record_step(
+            conn,
+            reading_id=reading_id,
+            trace_id=trace_id,
+            step_index=step_index,
+            step=step,
+        )
+        step_index += 1
+
+    # 1) CLASSIFY + 2) RETRIEVE
+    # Classify (pure HTTP to Ollama) and RAG retrieve (SQLite read + embed HTTP)
+    # are independent, so when both are enabled we run classify in a background
+    # worker thread while retrieve executes on the caller thread (preserving
+    # SQLite thread affinity) — cutting pre-stream TTFT by min(t_clf, t_rag).
+    classification: dict = {}
+    retrieved: list[dict] = []
+    retrieve_ms = 0
+    rag_status = "disabled"
+
+    should_classify = bool(run_agent and strategy.backend == "ollama")
+    if should_classify and enable_rag:
+        yield {"stage": "classify", "model": strategy.model}
+        ollama_url = settings.get("ollama_url", DEFAULT_OLLAMA_URL)
+        clf_future = _get_agent_executor().submit(
+            interpret_agent.classify,
+            question,
+            model=strategy.model,
+            url=ollama_url,
+            language=language,
+        )
+        yield {"stage": "retrieve"}
+        try:
+            retrieved, retrieve_ms, rag_status = _retrieve_chunks(
+                conn, cards, question, settings
+            )
+        finally:
+            clf_step, classification = clf_future.result()
+        _record(clf_step)
+        rstep = interpret_agent.retrieve_step(
+            retrieved=retrieved,
+            duration_ms=retrieve_ms,
+            topic_bias=classification.get("topic"),
+        )
+        _record(rstep)
+    else:
+        if should_classify:
+            yield {"stage": "classify", "model": strategy.model}
+            clf_step, classification = interpret_agent.classify(
+                question,
+                model=strategy.model,
+                url=settings.get("ollama_url", DEFAULT_OLLAMA_URL),
+                language=language,
+            )
+            _record(clf_step)
+
+        if enable_rag:
+            if run_agent:
+                yield {"stage": "retrieve"}
+            retrieved, retrieve_ms, rag_status = _retrieve_chunks(
+                conn, cards, question, settings
+            )
+        if run_agent:
+            rstep = interpret_agent.retrieve_step(
+                retrieved=retrieved,
+                duration_ms=retrieve_ms,
+                topic_bias=classification.get("topic"),
+            )
+            _record(rstep)
+
+    # 3) GENERATE → CRITIQUE → [REVISE → CRITIQUE] bounded loop
+    base_messages = build_messages(
+        cards,
+        template_name,
+        language=language,
+        style=style,
+        question=question,
+        user_context=user_context,
+        retrieved_chunks=retrieved,
+        classification=classification or None,
+        module_overlay=module_overlay,
+        module_payload=module_payload,
+        output_contract=output_contract,
+        module_safety_rules=module_safety_rules,
+    )
+    active_messages = base_messages
+    active_prompt_hash = compute_prompt_hash(active_messages)
+
+    max_attempts = 1 + (max(0, int(max_retries)) if run_agent else 0)
+    overall_started = time.monotonic()
+
+    final_text = ""
+    final_prompt_hash = active_prompt_hash
+    final_model = f"{strategy.backend}:{strategy.model}"
+    final_issues: list[str] = []
+    completed = False
+    retry_issues: list[str] = []
+    retry_reason = ""
+    attempt_buffer: list[str] = []
+    attempt_started = overall_started
+    current_attempt = 1
+    current_attempt_recorded = False
+
+    def _iter_attempt_chunks(messages: list[dict]) -> Iterator[str]:
+        """Stream one attempt, falling back from Ollama to OpenRouter mid-loop
+        if Ollama fails before emitting any tokens and a cloud key is set."""
+        nonlocal strategy, final_model
+        emitted_any = False
+        try:
+            for piece in stream_from_strategy(strategy, messages):
+                emitted_any = True
+                yield piece
+        except InterpretBackendError as exc:
+            if emitted_any or strategy.backend != "ollama":
+                raise
+            fallback = _openrouter_fallback_strategy(settings)
+            if fallback is None:
+                raise
+            clear_health_cache()
+            prev_model = f"{strategy.backend}:{strategy.model}"
+            strategy = fallback
+            final_model = f"{strategy.backend}:{strategy.model}"
+            fb_reason = str(exc)[:200]
+            _record(
+                interpret_agent.fallback_step(
+                    from_backend=prev_model,
+                    to_backend=final_model,
+                    duration_ms=0,
+                    reason=fb_reason,
+                    ok=True,
+                )
+            )
+            # Note: caller yields the stage event if desired; we signal via
+            # an internal sentinel? Better: handle directly in the loop below.
+            for piece in stream_from_strategy(strategy, messages):
+                yield piece
+
+    try:
+        for attempt in range(1, max_attempts + 1):
+            current_attempt = attempt
+            current_attempt_recorded = False
+            attempt_buffer = []
+            attempt_started = time.monotonic()
+            active_prompt_hash = compute_prompt_hash(active_messages)
+            prev_backend_label = f"{strategy.backend}:{strategy.model}"
+
+            if attempt == 1:
+                if run_agent:
+                    yield {
+                        "stage": "generate",
+                        "attempt": 1,
+                        "backend": strategy.backend,
+                        "model": strategy.model,
+                    }
+            else:
+                yield {
+                    "stage": "revise",
+                    "attempt": attempt,
+                    "issues": list(retry_issues),
+                    "reason": retry_reason,
+                    "backend": strategy.backend,
+                    "model": strategy.model,
+                }
+
+            sent_reset = False
+            try:
+                for piece in _iter_attempt_chunks(active_messages):
+                    current_backend_label = f"{strategy.backend}:{strategy.model}"
+                    if current_backend_label != prev_backend_label:
+                        yield {
+                            "stage": "fallback",
+                            "from": prev_backend_label,
+                            "to": current_backend_label,
+                            "attempt": attempt,
+                        }
+                        prev_backend_label = current_backend_label
+                    if attempt > 1 and not sent_reset:
+                        # Lazy reset on first revised token so the UI keeps
+                        # showing draft 1 during review/warmup and never blanks.
+                        yield {
+                            "reset": True,
+                            "attempt": attempt,
+                            "issues": list(retry_issues),
+                            "reason": retry_reason,
+                        }
+                        sent_reset = True
+                    attempt_buffer.append(piece)
+                    yield {"chunk": piece}
+            except InterpretBackendError as exc:
+                if attempt > 1 and not sent_reset and final_text:
+                    # Revision failed before overwriting draft 1 → graceful
+                    # degradation back to the completed draft 1!
+                    rev_dur = int((time.monotonic() - attempt_started) * 1000)
+                    _record(
+                        interpret_agent.revise_step(
+                            model=f"{strategy.backend}:{strategy.model}",
+                            duration_ms=rev_dur,
+                            attempt=attempt,
+                            reasons=retry_issues,
+                            answer="",
+                            prompt_hash=active_prompt_hash,
+                            ok=False,
+                            error=str(exc)[:200],
+                        )
+                    )
+                    _record(
+                        interpret_agent.fallback_step(
+                            from_backend=f"revise:attempt_{attempt}",
+                            to_backend="draft:attempt_1",
+                            duration_ms=0,
+                            reason=str(exc)[:200],
+                            ok=True,
+                        )
+                    )
+                    current_attempt_recorded = True
+                    yield {
+                        "stage": "fallback",
+                        "from": f"revise:attempt_{attempt}",
+                        "to": "draft:attempt_1",
+                        "reason": str(exc)[:200],
+                    }
+                    completed = True
+                    break
+                raise
+
+            attempt_duration_ms = int((time.monotonic() - attempt_started) * 1000)
+            attempt_text = "".join(attempt_buffer).strip()
+
+            if not attempt_text:
+                if attempt > 1 and final_text:
+                    _record(
+                        interpret_agent.revise_step(
+                            model=f"{strategy.backend}:{strategy.model}",
+                            duration_ms=attempt_duration_ms,
+                            attempt=attempt,
+                            reasons=retry_issues,
+                            answer="",
+                            prompt_hash=active_prompt_hash,
+                            ok=False,
+                            error="Empty revision output",
+                        )
+                    )
+                    _record(
+                        interpret_agent.fallback_step(
+                            from_backend=f"revise:attempt_{attempt}",
+                            to_backend="draft:attempt_1",
+                            duration_ms=0,
+                            reason="Empty revision output",
+                            ok=True,
+                        )
+                    )
+                    current_attempt_recorded = True
+                    completed = True
+                    break
+                completed = True
+                break
+
+            final_text = attempt_text
+            final_prompt_hash = active_prompt_hash
+            final_model = f"{strategy.backend}:{strategy.model}"
+
+            if not run_agent:
+                completed = True
+                break
+
+            # Record generation / revision trace step
+            if attempt == 1:
+                _record(
+                    interpret_agent.generate_step(
+                        model=final_model,
+                        duration_ms=attempt_duration_ms,
+                        answer=attempt_text,
+                        prompt_hash=active_prompt_hash,
+                        attempt=1,
+                    )
+                )
+            else:
+                _record(
+                    interpret_agent.revise_step(
+                        model=final_model,
+                        duration_ms=attempt_duration_ms,
+                        attempt=attempt,
+                        reasons=retry_issues,
+                        answer=attempt_text,
+                        prompt_hash=active_prompt_hash,
+                        ok=True,
+                    )
+                )
+            current_attempt_recorded = True
+
+            # Deterministic slop check + local LLM critique
+            slop_hits = detect_slop(attempt_text, language)
+            crit_out: dict = {}
+            if strategy.backend == "ollama":
+                yield {"stage": "critique", "attempt": attempt}
+                cstep, crit_out = interpret_agent.critique(
+                    attempt_text,
+                    question=question,
+                    cards=cards,
+                    model=strategy.model,
+                    url=settings.get("ollama_url", DEFAULT_OLLAMA_URL),
+                    language=language,
+                )
+                _record(cstep)
+
+            should_retry, merged_issues, reason = interpret_agent.should_retry_critique(
+                crit_out,
+                slop_hits=slop_hits,
+                module_safety_rules=module_safety_rules,
+            )
+            final_issues = merged_issues
+
+            if should_retry and attempt < max_attempts:
+                retry_issues = merged_issues
+                retry_reason = reason
+                active_messages = build_revision_messages(
+                    base_messages,
+                    previous_answer=attempt_text,
+                    issues=merged_issues,
+                    summary=str(crit_out.get("summary") or ""),
+                    language=language,
+                )
+                continue
+
+            completed = True
+            break
+    finally:
+        total_duration_ms = int((time.monotonic() - overall_started) * 1000)
+        partial_text = "".join(attempt_buffer).strip()
+        if not completed and partial_text:
+            # Preserve partial stream from the interrupted attempt
+            final_text = partial_text
+            final_prompt_hash = active_prompt_hash
+            final_model = f"{strategy.backend}:{strategy.model}"
+        generation_status = "complete" if completed else "partial"
+
+        if persist and final_text:
+            from datetime import datetime, timezone
+
+            save_interpretation(
+                conn,
+                reading_id=reading_id,
+                model=final_model,
+                style=style,
+                language=language,
+                content=final_text,
+                prompt_hash=final_prompt_hash,
+                duration_ms=total_duration_ms,
+                created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                input_snapshot=input_snapshot,
+                rag_snapshot={"status": rag_status, "entries": retrieved},
+                trace_id=trace_id,
+                prompt_version=prompt_version,
+                generation_status=generation_status,
+                safety_flags=final_issues,
+            )
+
+        if run_agent and not current_attempt_recorded and partial_text:
+            part_dur = int((time.monotonic() - attempt_started) * 1000)
+            if current_attempt == 1:
+                _record(
+                    interpret_agent.generate_step(
+                        model=final_model,
+                        duration_ms=part_dur,
+                        answer=partial_text,
+                        prompt_hash=active_prompt_hash,
+                        attempt=1,
+                    )
+                )
+            else:
+                _record(
+                    interpret_agent.revise_step(
+                        model=final_model,
+                        duration_ms=part_dur,
+                        attempt=current_attempt,
+                        reasons=retry_issues,
+                        answer=partial_text,
+                        prompt_hash=active_prompt_hash,
+                        ok=False,
+                        error="interrupted",
+                    )
+                )
 
 
 def interpret_reading_stream(
@@ -560,6 +1061,7 @@ def interpret_reading_stream(
     persist: bool = True,
     enable_rag: bool = True,
     enable_agent: bool = True,
+    max_retries: int = 0,
     input_snapshot: dict | None = None,
     prompt_version: str = "legacy-v1",
     module_overlay: str | None = None,
@@ -567,142 +1069,34 @@ def interpret_reading_stream(
     output_contract: str | None = None,
     module_safety_rules: list[str] | None = None,
 ) -> Iterator[str]:
-    """High-level: build prompt, resolve strategy, stream output,
-    accumulate into a buffer, persist on completion.
+    """Text-only streaming wrapper around ``interpret_reading_events``.
 
-    Yields each content chunk as it arrives so callers can forward to
-    SSE clients.
-
-    When ``question`` is provided, the user's question is folded into
-    the prompt and the model is steered to answer it through the cards.
-
-    When ``enable_rag`` is True (default), retrieves canonical card
-    meanings + optional question-relevance ranking from the corpus and
-    injects them as a reference block in the prompt.
-
-    When ``enable_agent`` is True AND a question is provided, runs the
-    full agent loop: classify → retrieve → generate → critique. Each
-    step is persisted to ``agent_steps``. Without a question, the loop
-    is skipped (classify/critique are meaningless without one) and the
-    fast path runs unchanged.
+    Defaults ``max_retries=0`` so string-only callers never receive
+    concatenated pre-reset + post-reset drafts. SSE and eval callers that
+    handle ``{"reset": True}`` events should use ``interpret_reading_events``.
+    In-loop runtime backend fallback (Ollama → OpenRouter before token 1)
+    still runs transparently here.
     """
-    settings = get_settings(conn)
-    strategy = resolve_strategy(settings)
-
-    # Agent mode only kicks in when there's a question to reason about.
-    run_agent = bool(enable_agent and question and question.strip())
-    trace_id = interpret_agent.new_trace_id() if run_agent else None
-    step_index = 0
-
-    # 1) CLASSIFY (agent mode only) — biases retrieval + future telemetry
-    classification: dict = {}
-    if run_agent:
-        clf_step, classification = interpret_agent.classify(
-            question, model=strategy.model,
-            url=settings.get("ollama_url", DEFAULT_OLLAMA_URL),
-            language=language,
-        )
-        interpret_agent.record_step(
-            conn, reading_id=reading_id, trace_id=trace_id,
-            step_index=step_index, step=clf_step,
-        )
-        step_index += 1
-
-    # 2) RETRIEVE — RAG is unchanged; we just timestamp it for the trace
-    retrieved: list[dict] = []
-    retrieve_ms = 0
-    rag_status = "disabled"
-    if enable_rag:
-        retrieved, retrieve_ms, rag_status = _retrieve_chunks(
-            conn, cards, question, settings
-        )
-    if run_agent:
-        rstep = interpret_agent.retrieve_step(
-            retrieved=retrieved, duration_ms=retrieve_ms,
-            topic_bias=classification.get("topic"),
-        )
-        interpret_agent.record_step(
-            conn, reading_id=reading_id, trace_id=trace_id,
-            step_index=step_index, step=rstep,
-        )
-        step_index += 1
-
-    # 3) GENERATE — stream tokens to the caller as they arrive
-    messages = build_messages(
-        cards, template_name,
-        language=language, style=style,
+    for event in interpret_reading_events(
+        conn,
+        reading_id=reading_id,
+        cards=cards,
+        template_name=template_name,
+        style=style,
+        language=language,
         question=question,
         user_context=user_context,
-        retrieved_chunks=retrieved,
+        persist=persist,
+        enable_rag=enable_rag,
+        enable_agent=enable_agent,
+        max_retries=max_retries,
+        input_snapshot=input_snapshot,
+        prompt_version=prompt_version,
         module_overlay=module_overlay,
         module_payload=module_payload,
         output_contract=output_contract,
         module_safety_rules=module_safety_rules,
-    )
-    prompt_hash = compute_prompt_hash(messages)
-
-    started = time.monotonic()
-    buffer: list[str] = []
-    completed = False
-    interpretation_id = None
-    try:
-        for piece in stream_from_strategy(strategy, messages):
-            buffer.append(piece)
-            yield piece
-        completed = True
-    finally:
-        duration_ms = int((time.monotonic() - started) * 1000)
-        full = "".join(buffer).strip()
-        generation_status = "complete" if completed else "partial"
-        if persist and full:
-            from datetime import datetime, timezone
-            interpretation_id = save_interpretation(
-                conn,
-                reading_id=reading_id,
-                model=f"{strategy.backend}:{strategy.model}",
-                style=style,
-                language=language,
-                content=full,
-                prompt_hash=prompt_hash,
-                duration_ms=duration_ms,
-                created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                input_snapshot=input_snapshot,
-                rag_snapshot={"status": rag_status, "entries": retrieved},
-                trace_id=trace_id,
-                prompt_version=prompt_version,
-                generation_status=generation_status,
-                safety_flags=[],
-            )
-
-        # 4) Trace generation + run critique (agent mode only). All
-        # post-stream work happens in finally so a client disconnect
-        # doesn't lose the steps recorded so far.
-        if run_agent and full:
-            gstep = interpret_agent.generate_step(
-                model=f"{strategy.backend}:{strategy.model}",
-                duration_ms=duration_ms, answer=full, prompt_hash=prompt_hash,
-            )
-            interpret_agent.record_step(
-                conn, reading_id=reading_id, trace_id=trace_id,
-                step_index=step_index, step=gstep,
-            )
-            step_index += 1
-            # Critic runs only against the local Ollama (avoid double
-            # OpenRouter spend); skip if the local backend isn't there.
-            if strategy.backend == "ollama":
-                cstep, _crit = interpret_agent.critique(
-                    full, question=question, cards=cards,
-                    model=strategy.model,
-                    url=settings.get("ollama_url", DEFAULT_OLLAMA_URL),
-                    language=language,
-                )
-                interpret_agent.record_step(
-                    conn, reading_id=reading_id, trace_id=trace_id,
-                    step_index=step_index, step=cstep,
-                )
-                if interpretation_id is not None:
-                    update_interpretation_safety(
-                        conn,
-                        interpretation_id,
-                        list(_crit.get("issues") or []),
-                    )
+    ):
+        chunk = event.get("chunk")
+        if chunk:
+            yield chunk

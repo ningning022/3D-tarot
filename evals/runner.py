@@ -149,14 +149,14 @@ def _extract_metrics(trace: list[dict]) -> dict:
         s = step["step"]
         dur = int(step.get("duration_ms", 0))
         if s == "classify":
-            out["classify_ms"] = dur
+            out["classify_ms"] += dur
             out["topic_predicted"] = step["output"].get("topic")
         elif s == "retrieve":
-            out["retrieve_ms"] = dur
-        elif s == "generate":
-            out["generate_ms"] = dur
+            out["retrieve_ms"] += dur
+        elif s in ("generate", "revise"):
+            out["generate_ms"] += dur
         elif s == "critique":
-            out["critique_ms"] = dur
+            out["critique_ms"] += dur
             out["critique_score"] = step["output"].get("score")
             out["critique_issues"] = step["output"].get("issues", [])
     return out
@@ -184,7 +184,7 @@ def run_one(
     started = time.monotonic()
     try:
         buffer = []
-        for chunk in interpret_service.interpret_reading_stream(
+        for event in interpret_service.interpret_reading_events(
             conn,
             reading_id=synthetic_reading_id,
             cards=cards,
@@ -194,8 +194,14 @@ def run_one(
             persist=False,        # don't pollute interpretations table
             enable_rag=True,
             enable_agent=True,
+            max_retries=interpret_service.DEFAULT_MAX_AGENT_RETRIES,
         ):
-            buffer.append(chunk)
+            if event.get("reset"):
+                buffer.clear()
+                continue
+            chunk = event.get("chunk")
+            if chunk:
+                buffer.append(chunk)
         answer = "".join(buffer).strip()
         err = None
     except Exception as exc:   # noqa: BLE001 — eval must capture everything

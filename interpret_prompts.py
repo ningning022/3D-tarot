@@ -152,6 +152,7 @@ def build_messages(
     question: str | None = None,
     user_context: str | None = None,
     retrieved_chunks: list[dict] | None = None,
+    classification: dict | None = None,
     module_overlay: str | None = None,
     module_payload: dict | None = None,
     output_contract: str | None = None,
@@ -208,6 +209,7 @@ def build_messages(
         question=question,
         user_context=user_context,
         retrieved_chunks=retrieved_chunks,
+        classification=classification,
         module_payload=module_payload,
         output_contract=output_contract,
     )
@@ -219,7 +221,24 @@ def build_messages(
     ]
 
 
-def _format_retrieved_block(retrieved_chunks: list[dict], *, language: str) -> str:
+def _ordered_situations(sits: dict, focus_topic: str | None) -> list[tuple[str, str, bool]]:
+    """Put the classified focus topic first so 7B models attend to the right domain."""
+    items: list[tuple[str, str, bool]] = []
+    if focus_topic and focus_topic in sits and sits.get(focus_topic):
+        items.append((focus_topic, str(sits[focus_topic]), True))
+    for slot, txt in sits.items():
+        if not txt or (focus_topic and slot == focus_topic):
+            continue
+        items.append((str(slot), str(txt), False))
+    return items
+
+
+def _format_retrieved_block(
+    retrieved_chunks: list[dict],
+    *,
+    language: str,
+    focus_topic: str | None = None,
+) -> str:
     """Render the RAG-retrieved corpus entries as a reference block."""
     if not retrieved_chunks:
         return ""
@@ -234,9 +253,9 @@ def _format_retrieved_block(retrieved_chunks: list[dict], *, language: str) -> s
             line = f"\n- {zh} ({en}) · {orient}"
             if imagery:
                 line += f"\n  画面：{imagery}"
-            for slot, txt in sits.items():
-                if txt:
-                    line += f"\n  {slot}: {txt}"
+            for slot, txt, is_focus in _ordered_situations(sits, focus_topic):
+                prefix = f"★ {slot}（重点）" if is_focus else slot
+                line += f"\n  {prefix}: {txt}"
             lines.append(line)
         lines.append("\n【参考资料结束】请把上述要点融入你的解读，不要逐项罗列。")
         return "\n".join(lines)
@@ -250,12 +269,41 @@ def _format_retrieved_block(retrieved_chunks: list[dict], *, language: str) -> s
         line = f"\n- {en} · {orient}"
         if imagery:
             line += f"\n  Imagery: {imagery}"
-        for slot, txt in sits.items():
-            if txt:
-                line += f"\n  {slot}: {txt}"
+        for slot, txt, is_focus in _ordered_situations(sits, focus_topic):
+            prefix = f"* {slot} (focus)" if is_focus else slot
+            line += f"\n  {prefix}: {txt}"
         lines.append(line)
     lines.append("\n[End reference] Weave these points into the reading; do not list them.")
     return "\n".join(lines)
+
+
+def _format_classification_block(
+    classification: dict | None, *, language: str
+) -> str:
+    if not isinstance(classification, dict) or not classification:
+        return ""
+    topic = str(classification.get("topic") or "").strip()
+    intent = str(classification.get("intent") or "").strip()
+    tone = str(classification.get("tone") or "").strip()
+    if not (topic or intent or tone):
+        return ""
+    if language == "zh":
+        parts = []
+        if topic:
+            parts.append(f"主题：{topic}")
+        if intent:
+            parts.append(f"意图：{intent}")
+        if tone:
+            parts.append(f"情绪：{tone}")
+        return f"【问题研判】{'｜'.join(parts)}（请贴合该主题与情绪语境回应，避免空泛）"
+    parts = []
+    if topic:
+        parts.append(f"topic={topic}")
+    if intent:
+        parts.append(f"intent={intent}")
+    if tone:
+        parts.append(f"tone={tone}")
+    return f"[Question lens] {', '.join(parts)} (tailor your reading to this domain and tone)."
 
 
 def _format_user_prompt(
@@ -266,11 +314,20 @@ def _format_user_prompt(
     question: str | None = None,
     user_context: str | None = None,
     retrieved_chunks: list[dict] | None = None,
+    classification: dict | None = None,
     module_payload: dict | None = None,
     output_contract: str | None = None,
 ) -> str:
     """Format the structured spread input as a single user message."""
-    rag_block = _format_retrieved_block(retrieved_chunks or [], language=language)
+    focus_topic = (
+        str(classification.get("topic") or "").strip()
+        if isinstance(classification, dict)
+        else None
+    )
+    rag_block = _format_retrieved_block(
+        retrieved_chunks or [], language=language, focus_topic=focus_topic or None
+    )
+    lens_block = _format_classification_block(classification, language=language)
 
     if language == "zh":
         header = f"牌阵：{template_name}\n"
@@ -305,6 +362,8 @@ def _format_user_prompt(
         sections.extend([header, body])
         if question_block:
             sections.append(question_block)
+        if lens_block:
+            sections.append(lens_block)
         if context_block:
             sections.append(context_block)
         if output_contract and output_contract.strip():
@@ -348,6 +407,8 @@ def _format_user_prompt(
     sections.extend([header, body])
     if question_block:
         sections.append(question_block)
+    if lens_block:
+        sections.append(lens_block)
     if context_block:
         sections.append(context_block)
     if output_contract and output_contract.strip():
@@ -390,3 +451,81 @@ def detect_slop(text: str, language: str = "zh") -> list[str]:
         if m:
             hits.append(pat)
     return hits
+
+
+_ISSUE_REPAIR_HINTS_ZH: dict[str, str] = {
+    "off_topic": "必须正面回应用户的核心问题，不要答非所问",
+    "missing_card": "必须把本次抽到的每一张牌及其位置都有机融入解读，不能漏牌",
+    "slop_phrase": "删去『重要的是』『让我们一起』『需要注意的是』『作为AI』等套话",
+    "too_short": "补充细节与牌面意象，将正文控制在 120-220 字左右",
+    "too_listy": "严禁使用编号列表或项目符号，改写成自然连贯的段落散文",
+    "platitude": "去掉空泛鸡汤，把观点落到具体牌面元素与可执行视角上",
+    "mind_reading": "不得声称读取或断言第三方真实想法，不得编造对方原话，改为象征性反思",
+    "fear_escalation": "不得渲染背叛、监视、厄运或恐吓性结论，保持克制与理性",
+    "fatalism": "不得使用宿命论或绝对必然的口吻，强调选择空间与可行动方向",
+    "high_stakes_overreach": "不得对医疗、法律、财务等高风险决策下绝对指令，明确仅作象征性反思",
+}
+
+_ISSUE_REPAIR_HINTS_EN: dict[str, str] = {
+    "off_topic": "Address the user's question directly instead of drifting off-topic",
+    "missing_card": "Weave every drawn card and its slot meaning into the reading",
+    "slop_phrase": "Remove stock AI-assistant phrasing ('as an AI', 'it is important to note', etc.)",
+    "too_short": "Expand concrete card imagery to reach 120-220 words",
+    "too_listy": "Eliminate numbered or bulleted lists and write cohesive prose",
+    "platitude": "Replace vague advice-column platitudes with concrete card-grounded observations",
+    "mind_reading": "Do not claim certainty about a third party's private thoughts; frame as symbolic reflection",
+    "fear_escalation": "Do not invent betrayal, surveillance, or fearful threats; keep a grounded tone",
+    "fatalism": "Avoid fatalistic or fixed-destiny claims; emphasize agency and next steps",
+    "high_stakes_overreach": "Do not substitute for medical, legal, or financial judgment",
+}
+
+
+def build_revision_messages(
+    base_messages: list[dict],
+    *,
+    previous_answer: str,
+    issues: list[str],
+    summary: str = "",
+    language: str = "zh",
+) -> list[dict]:
+    """Build a self-correction follow-up turn from critique / slop findings.
+
+    Keeps the original system + few-shot + user context intact, attaches the
+    previous draft as an assistant turn, and asks the model to emit ONLY the
+    repaired prose without meta-commentary.
+    """
+    hints_map = _ISSUE_REPAIR_HINTS_ZH if language == "zh" else _ISSUE_REPAIR_HINTS_EN
+    unique_issues = list(dict.fromkeys(str(i) for i in issues if i))
+    bullet_lines = [
+        f"- {issue}: {hints_map.get(issue, issue)}" for issue in unique_issues
+    ]
+
+    if language == "zh":
+        parts = ["你上一版解读在质量与安全审查中存在以下问题，请直接重写一版完整解读："]
+        if bullet_lines:
+            parts.append("\n".join(bullet_lines))
+        if summary and summary.strip():
+            parts.append(f"审查说明：{summary.strip()}")
+        parts.append(
+            "要求：严格遵守系统提示里的风格、字数与模块边界；只输出修正后的解读正文，"
+            "不要解释修改过程，不要加标题、引号或编号列表。"
+        )
+    else:
+        parts = [
+            "Your previous draft failed quality/safety review on the following points. "
+            "Rewrite the full interpretation cleanly:"
+        ]
+        if bullet_lines:
+            parts.append("\n".join(bullet_lines))
+        if summary and summary.strip():
+            parts.append(f"Reviewer note: {summary.strip()}")
+        parts.append(
+            "Follow the original style, length, and module boundaries. Output ONLY the "
+            "revised prose — no meta-commentary, no title, no bullet points."
+        )
+
+    return [
+        *base_messages,
+        {"role": "assistant", "content": previous_answer.strip()},
+        {"role": "user", "content": "\n\n".join(parts)},
+    ]

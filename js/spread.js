@@ -3,7 +3,22 @@ const _spreadHome = new THREE.Vector3();
 const _spreadHomeScale = new THREE.Vector3();
 const _spreadWorldPos = new THREE.Vector3();
 const _spreadWorldQuat = new THREE.Quaternion();
+let _spreadSharedGeo = null;
+let _spreadBackMat = null;
 let mousePreviewCard = null;
+
+function _ensureSpreadSharedResources() {
+    if (!_spreadSharedGeo) {
+        _spreadSharedGeo = new THREE.BoxGeometry(2.0, 3.5, 0.14);
+        _spreadSharedGeo.userData = { shared: true };
+    }
+    if (!_spreadBackMat) {
+        _spreadBackMat = new THREE.MeshStandardMaterial({
+            map: makeRoundedTexture(CARD_BACK, 2.1, 3.7, 0.06)
+        });
+        _spreadBackMat.userData = { shared: true };
+    }
+}
 
 function createRandomCardMarker() {
     return { __randomCard: true };
@@ -60,20 +75,17 @@ function spawnCard(slot, cardDef, isReversed, slotLabel) {
         cardDef = FULL_DECK[cardId];
     }
 
-    const cardW = 2.0;
-    const cardH = 3.5;
-    const geo = new THREE.BoxGeometry(cardW, cardH, 0.14);
-
+    _ensureSpreadSharedResources();
     const materials = [
         new THREE.MeshStandardMaterial({ color: 0x17100a, roughness: 0.72, metalness: 0.08, emissive: 0x130804, emissiveIntensity: 0.18 }),
         new THREE.MeshStandardMaterial({ color: 0x17100a, roughness: 0.72, metalness: 0.08, emissive: 0x130804, emissiveIntensity: 0.18 }),
         new THREE.MeshStandardMaterial({ color: 0xb78635, roughness: 0.5, metalness: 0.34, emissive: 0x2d1605, emissiveIntensity: 0.16 }),
         new THREE.MeshStandardMaterial({ color: 0xb78635, roughness: 0.5, metalness: 0.34, emissive: 0x2d1605, emissiveIntensity: 0.16 }),
-        new THREE.MeshStandardMaterial({ map: makeRoundedTexture(CARD_BACK, 2.1, 3.7, 0.06) }),       // 卡背圆角
+        _spreadBackMat,       // 卡背圆角（共享材质）
         new THREE.MeshStandardMaterial({ map: makeRoundedTexture(IMG_BASE + cardDef.file, 2.1, 3.7, 0.06) })  // 卡面圆角
     ];
 
-    const card = new THREE.Mesh(geo, materials);
+    const card = new THREE.Mesh(_spreadSharedGeo, materials);
     card.castShadow = true;
     card.receiveShadow = true;
     // 居中排列：以 spreadCards 张平均分布，间距 2.8
@@ -259,7 +271,8 @@ function handleMouseCardSelection() {
     raycaster.setFromCamera(handScreenPos, camera);
 
     if (spreadState === 'IDLE') {
-        const hit = raycaster.intersectObjects(idleCards.map(entry => entry.mesh))[0];
+        const meshes = typeof getIdleCardMeshes === 'function' ? getIdleCardMeshes() : idleCards.map(entry => entry.mesh);
+        const hit = raycaster.intersectObjects(meshes)[0];
         if (!hit) return false;
         const clickedId = getMouseCardId(hit.object);
         const selectedIdleIds = idlePinchedCards.map(getMouseCardId);
@@ -422,7 +435,7 @@ function handleIdleGestures(now) {
     }
 
     // 用 raycaster 检测被指向/捏住的轮盘牌（仅检测未被 dismiss 的）
-    const meshes = idleCards.map(c => c.mesh);
+    const meshes = typeof getIdleCardMeshes === 'function' ? getIdleCardMeshes() : idleCards.map(c => c.mesh);
     raycaster.setFromCamera(handScreenPos, camera);
     const hits = raycaster.intersectObjects(meshes);
     const hitMesh = hits.length > 0 ? hits[0].object : null;

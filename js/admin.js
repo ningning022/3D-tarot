@@ -230,6 +230,7 @@ const AdminChronicle = (() => {
                 <div class="reading-detail-actions">
                     <button class="detail-action" data-detail-action="focus-note" type="button">编辑 / Edit</button>
                     <button class="detail-action" data-detail-action="export" type="button">导出 / Export</button>
+                    <a class="detail-action" href="telemetry.html?rid=${encodeURIComponent(reading.id)}" target="_blank" rel="noopener">链路 / Trace</a>
                     <strong>${replayCards.length} ${cardWord}</strong>
                 </div>
             </div>
@@ -325,8 +326,8 @@ const AdminChronicle = (() => {
             </div>
             <section class="admin-mini-panel" style="margin-top:14px">
                 <h3>使用说明 / Notes</h3>
-                <p style="margin:4px 0;opacity:.8">所有牌面图片存放在 <code style="color:var(--stage-gold-bright)">image2/</code> 目录下，格式为 <code style="color:var(--stage-gold-bright)">00.jpg</code>（背面）、<code style="color:var(--stage-gold-bright)">01.jpg</code>~<code style="color:var(--stage-gold-bright)">78.jpg</code>（牌面）。</p>
-                <p style="margin:4px 0;opacity:.8">牌库可通过替换图片文件更换主题，文件名需保持一致。</p>
+                <p style="margin:4px 0;opacity:.8">所有牌面图片存放在 <code style="color:var(--stage-gold-bright)">image2/</code> 目录下：背面为 <code style="color:var(--stage-gold-bright)">00.jpg</code>，大阿卡纳为 <code style="color:var(--stage-gold-bright)">RWS_Tarot_00_Fool.jpg</code> ~ <code style="color:var(--stage-gold-bright)">RWS_Tarot_21_World.jpg</code>，小阿卡纳为 <code style="color:var(--stage-gold-bright)">Cups / Wands / Swords / Pents 01~14.jpg</code>。</p>
+                <p style="margin:4px 0;opacity:.8">牌库可通过替换图片文件更换主题，文件名需与 <code style="color:var(--stage-gold-bright)">js/deck.js</code> 保持一致。</p>
             </section>
         `;
     }
@@ -364,12 +365,14 @@ const AdminChronicle = (() => {
             <div class="admin-settings-actions" style="margin-top:18px">
                 <button class="admin-link danger-button" data-detail-action="clear" type="button">🗑 清空数据库 / Clear Database</button>
                 <button class="admin-link" data-detail-action="clear-notes" type="button">清空笔记 / Clear Notes</button>
+                <a class="admin-link" href="telemetry.html" target="_blank" rel="noopener">Agent Telemetry</a>
                 <a class="admin-link" href="Three.html">← 返回占卜 / Back to Tarot</a>
             </div>
             <div id="settings-confirm" style="display:none;margin-top:14px;padding:14px;border:1px solid rgba(255,100,90,0.6);border-radius:6px;background:rgba(80,10,10,0.6)">
-                <p style="margin:0 0 10px;color:#ffb0a8">⚠ 此操作不可撤销！将删除所有占卜记录。<br>This action cannot be undone! All reading records will be deleted.</p>
-                <div style="display:flex;gap:8px">
-                    <button class="admin-link danger-button" data-detail-action="confirm-clear" type="button">确认删除 / Confirm Delete</button>
+                <p style="margin:0 0 10px;color:#ffb0a8">⚠ 此操作不可撤销！将删除所有占卜、咨询、解读与链路记录。<br>请输入 <code>CLEAR</code> 确认清空 / Type <code>CLEAR</code> to confirm.</p>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                    <input id="settings-clear-input" type="text" autocomplete="off" placeholder="输入 CLEAR" aria-label="Type CLEAR to confirm database reset" style="min-height:34px;padding:6px 10px;border-radius:5px;border:1px solid rgba(255,140,120,0.6);background:rgba(0,0,0,0.35);color:#fff;width:150px" />
+                    <button id="settings-confirm-clear-btn" class="admin-link danger-button" data-detail-action="confirm-clear" type="button" disabled>确认删除 / Confirm Delete</button>
                     <button class="admin-link" data-detail-action="cancel-clear" type="button">取消 / Cancel</button>
                 </div>
             </div>
@@ -493,6 +496,7 @@ const AdminChronicle = (() => {
         if (!detail) return;
         const health = state.systemHealth;
         const isOnline = health && health.ok;
+        const activePort = (typeof window !== 'undefined' && window.location && window.location.port) || '8080';
         const status = health
             ? `${isOnline ? '✅ 在线 / Online' : '❌ 离线 / Offline'} — database: ${health.database || 'unknown'}`
             : '⏳ 检测中 / Checking...';
@@ -503,30 +507,33 @@ const AdminChronicle = (() => {
                     <h2>运行状态 / Runtime Health</h2>
                     <span>${escapeHtml(status)}</span>
                 </div>
-                <button class="detail-action" data-detail-action="refresh-system" type="button">刷新 / Refresh</button>
+                <div class="reading-detail-actions">
+                    <a class="detail-action" href="telemetry.html" target="_blank" rel="noopener">Agent Telemetry</a>
+                    <button class="detail-action" data-detail-action="refresh-system" type="button">刷新 / Refresh</button>
+                </div>
             </div>
             <div class="admin-info-grid">
                 <article class="admin-mini-panel">
                     <h3>后端服务 / Backend</h3>
                     <strong style="color:${isOnline ? '#6fdf7a' : '#ff9090'}">${isOnline ? '运行中 / Running' : '未启动 / Stopped'}</strong>
-                    <span>${isOnline ? `server.py 正在监听 / Listening on port ${health.port || 5000}` : '请在项目目录运行 python server.py / Run python server.py in project dir'}</span>
+                    <span>${isOnline ? `server.py 正在监听 / Listening on port ${escapeHtml(String(health.port || activePort))}` : '请在项目目录运行 python server.py / Run python server.py in project dir'}</span>
                 </article>
                 <article class="admin-mini-panel">
                     <h3>数据库 / Database</h3>
                     <strong>${health ? escapeHtml(health.database || 'N/A') : '未知 / Unknown'}</strong>
-                    <span>SQLite · 本地文件 / Local file</span>
+                    <span>SQLite (WAL) · 本地文件 / Local file</span>
                 </article>
                 <article class="admin-mini-panel">
                     <h3>前端模式 / Frontend</h3>
-                    <strong>Local-First</strong>
-                    <span>Three.js · MediaPipe · 离线可用 / Works offline</span>
+                    <strong>Local-First Data</strong>
+                    <span>本地数据 · Three.js &amp; MediaPipe 通过 CDN 加载</span>
                 </article>
             </div>
             <section class="admin-mini-panel" style="margin-top:14px">
                 <h3>如何启动 / How to start server</h3>
                 <p style="margin:4px 0;opacity:.8">在项目根目录打开终端，运行：</p>
-                <code style="display:block;margin:6px 0;padding:8px 12px;background:rgba(0,0,0,0.4);border-radius:4px;color:var(--stage-gold-bright)">python server.py</code>
-                <p style="margin:4px 0;opacity:.8">默认端口 5000。启动后刷新此页即可看到记录。</p>
+                <code style="display:block;margin:6px 0;padding:8px 12px;background:rgba(0,0,0,0.4);border-radius:4px;color:var(--stage-gold-bright)">python server.py --port 8080</code>
+                <p style="margin:4px 0;opacity:.8">默认端口 8080（支持 --port 或 PORT 环境变量）。启动后刷新此页即可看到记录。</p>
             </section>
         `;
     }
@@ -640,10 +647,17 @@ const AdminChronicle = (() => {
         const clearButton = el('clear-readings');
         if (clearButton) clearButton.addEventListener('click', () => {
             setView('settings');
-            // Render settings first, then reveal the confirm panel
+            // Render settings first, then reveal and focus the CLEAR confirm panel
             setTimeout(() => {
                 const confirmPanel = el('settings-confirm');
                 if (confirmPanel) confirmPanel.style.display = 'block';
+                const input = el('settings-clear-input');
+                const confirmBtn = el('settings-confirm-clear-btn');
+                if (input) {
+                    input.value = '';
+                    input.focus();
+                }
+                if (confirmBtn) confirmBtn.disabled = true;
             }, 50);
         });
 
@@ -672,14 +686,31 @@ const AdminChronicle = (() => {
                 if (action === 'save-note') saveCurrentNote();
                 if (action === 'export') exportCurrentReading();
                 if (action === 'clear') {
-                    // Show inline confirm panel instead of window.prompt
+                    // Show inline CLEAR confirmation panel instead of window.prompt
                     const confirmPanel = el('settings-confirm');
                     if (confirmPanel) confirmPanel.style.display = 'block';
+                    const input = el('settings-clear-input');
+                    const confirmBtn = el('settings-confirm-clear-btn');
+                    if (input) {
+                        input.value = '';
+                        input.focus();
+                    }
+                    if (confirmBtn) confirmBtn.disabled = true;
                 }
-                if (action === 'confirm-clear') clearAllReadingsConfirmed();
+                if (action === 'confirm-clear') {
+                    const input = el('settings-clear-input');
+                    if (!input || input.value.trim() !== 'CLEAR') {
+                        setStatus('请输入 CLEAR 以确认清空 / Type CLEAR to confirm');
+                        if (input) input.focus();
+                        return;
+                    }
+                    clearAllReadingsConfirmed();
+                }
                 if (action === 'cancel-clear') {
                     const confirmPanel = el('settings-confirm');
                     if (confirmPanel) confirmPanel.style.display = 'none';
+                    const input = el('settings-clear-input');
+                    if (input) input.value = '';
                 }
                 if (action === 'clear-notes') {
                     try {
@@ -693,6 +724,14 @@ const AdminChronicle = (() => {
                     } catch(e) { setStatus('清空笔记失败 / Failed to clear notes'); }
                 }
                 if (action === 'refresh-system') refreshSystemHealth();
+            });
+            detail.addEventListener('input', event => {
+                if (event.target && event.target.id === 'settings-clear-input') {
+                    const confirmBtn = el('settings-confirm-clear-btn');
+                    if (confirmBtn) {
+                        confirmBtn.disabled = event.target.value.trim() !== 'CLEAR';
+                    }
+                }
             });
         }
     }

@@ -19,6 +19,8 @@
     --retrieve: #f5c451;
     --generate: #6dd58c;
     --critique: #d291ff;
+    --revise: #ff9f5a;
+    --fallback: #ff6b8b;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; background: var(--bg); color: var(--text); }
@@ -66,6 +68,8 @@
   .step .name.retrieve { color: var(--retrieve); }
   .step .name.generate { color: var(--generate); }
   .step .name.critique { color: var(--critique); }
+  .step .name.revise { color: var(--revise); }
+  .step .name.fallback { color: var(--fallback); }
   .meta { color: var(--muted); font-size: 12px; }
   .pill {
     display: inline-block; padding: 2px 8px; border-radius: 999px;
@@ -105,7 +109,7 @@
 <body>
 
 <h1>Agent Telemetry</h1>
-<p class="sub">查看任一 reading 的 Agent 推理链路 — classify → retrieve → generate → critique</p>
+<p class="sub">查看任一 reading 的 Agent 推理链路 — classify → retrieve → generate → critique → [revise / fallback]</p>
 
 <div class="controls">
   <label class="status" for="rid">Reading ID</label>

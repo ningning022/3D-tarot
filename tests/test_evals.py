@@ -274,12 +274,15 @@ class TestRunOne(unittest.TestCase):
                         ok=True,
                     ),
                 )
-                # Emit fake stream pieces.
+                # Emit draft 1, then a self-correction reset + revised draft 2.
+                yield {"stage": "generate", "attempt": 1}
+                yield {"chunk": "Draft 1 (discarded)"}
+                yield {"reset": True, "attempt": 2, "issues": ["slop_phrase"], "reason": "slop_detected"}
                 for piece in ("Hello ", "world"):
-                    yield piece
+                    yield {"chunk": piece}
 
             with mock.patch.object(
-                interpret_service, "interpret_reading_stream",
+                interpret_service, "interpret_reading_events",
                 side_effect=fake_stream,
             ):
                 result = runner_mod.run_one(item, conn, eval_index=0)

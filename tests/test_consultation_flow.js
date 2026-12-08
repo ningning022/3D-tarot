@@ -2143,6 +2143,38 @@ async function testRunSavedInterpretationWithoutConsultation() {
     assert.strictEqual(loadCount, 0);
 }
 
+async function testRunSavedInterpretationResetsOnRevision() {
+    const seen = [];
+    const deps = {
+        async *streamInterpretation() {
+            yield { stage: 'generate', attempt: 1 };
+            yield { chunk: '初稿将被替换' };
+            yield { stage: 'critique', attempt: 1 };
+            yield { stage: 'revise', attempt: 2, issues: ['slop_phrase'] };
+            yield { reset: true, attempt: 2, issues: ['slop_phrase'] };
+            yield { chunk: '修订后的' };
+            yield { chunk: '最终解读' };
+            yield { done: true };
+        },
+        api: {
+            async loadConsultation() {
+                return { interpretations: [] };
+            }
+        }
+    };
+
+    const result = await runSavedInterpretation(
+        { readingId: 33, consultationId: null },
+        { style: 'traditional' },
+        deps,
+        event => seen.push(event)
+    );
+
+    assert.strictEqual(result.content, '修订后的最终解读');
+    assert.strictEqual(result.done, true);
+    assert.ok(seen.some(e => e.reset === true));
+}
+
 async function testRunSavedInterpretationConvertsStreamError() {
     const seenEvents = [];
     const deps = {
@@ -2636,6 +2668,7 @@ const tests = [
     ['persist draft cards routes reading once', testPersistDraftCardsRoutesReadingOnce],
     ['run saved interpretation streams and selects latest complete', testRunSavedInterpretationStreamsAndSelectsLatestComplete],
     ['run saved interpretation without consultation', testRunSavedInterpretationWithoutConsultation],
+    ['run saved interpretation resets on revision', testRunSavedInterpretationResetsOnRevision],
     ['run saved interpretation converts stream error', testRunSavedInterpretationConvertsStreamError],
     ['run saved interpretation rejects early end', testRunSavedInterpretationRejectsEarlyEnd],
     ['validate review returns field errors', testValidateReviewReturnsFieldErrors],

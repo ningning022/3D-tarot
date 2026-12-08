@@ -26,10 +26,12 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Iterable
@@ -230,6 +232,18 @@ def call_ollama_json(
         return json.loads(m.group(0))
 
 
+_DEFAULT_CALL_OLLAMA_JSON = call_ollama_json
+_CLASSIFY_CACHE_MAX = 256
+_CLASSIFY_CACHE_LOCK = threading.Lock()
+_CLASSIFY_CACHE: OrderedDict[tuple[str, str, str, str], dict] = OrderedDict()
+
+
+def clear_classify_cache() -> None:
+    """Clear the in-memory question classification LRU cache."""
+    with _CLASSIFY_CACHE_LOCK:
+        _CLASSIFY_CACHE.clear()
+
+
 # ── Classifier ──────────────────────────────────────────────────
 
 
@@ -290,8 +304,24 @@ def classify(
     default classification (general / clarity / neutral) so downstream
     code can proceed."""
     started = time.monotonic()
-    summary = question.strip()[:200]
+    normalized_q = question.strip()
+    summary = normalized_q[:200]
     default = {"topic": "general", "intent": "clarity", "tone": "neutral"}
+
+    use_cache = call_ollama_json is _DEFAULT_CALL_OLLAMA_JSON
+    cache_key = (model, url.rstrip("/"), language, normalized_q)
+    if use_cache:
+        with _CLASSIFY_CACHE_LOCK:
+            cached = _CLASSIFY_CACHE.get(cache_key)
+            if cached is not None:
+                _CLASSIFY_CACHE.move_to_end(cache_key)
+                result = dict(cached)
+                step = AgentStep(
+                    step="classify", model=model, duration_ms=0,
+                    input_summary=summary, output=result, ok=True,
+                )
+                return step, result
+
     try:
         raw = call_ollama_json(
             _classify_messages(question, language),
@@ -310,6 +340,12 @@ def classify(
         "intent": _coerce_enum(raw.get("intent"), INTENTS, "clarity"),
         "tone": _coerce_enum(raw.get("tone"), TONES, "neutral"),
     }
+    if use_cache:
+        with _CLASSIFY_CACHE_LOCK:
+            _CLASSIFY_CACHE[cache_key] = dict(result)
+            _CLASSIFY_CACHE.move_to_end(cache_key)
+            while len(_CLASSIFY_CACHE) > _CLASSIFY_CACHE_MAX:
+                _CLASSIFY_CACHE.popitem(last=False)
     dur = int((time.monotonic() - started) * 1000)
     step = AgentStep(
         step="classify", model=model, duration_ms=dur,
@@ -468,19 +504,127 @@ def retrieve_step(
     )
 
 
+HIGH_PRIORITY_SAFETY_ISSUES = frozenset(
+    {
+        "mind_reading",
+        "fear_escalation",
+        "fatalism",
+        "high_stakes_overreach",
+    }
+)
+RETRY_SCORE_THRESHOLD = 5
+
+
+def should_retry_critique(
+    critique_output: dict | None,
+    *,
+    slop_hits: list[str] | None = None,
+    module_safety_rules: list[str] | None = None,
+) -> tuple[bool, list[str], str]:
+    """Decide whether a generated draft should re-enter the agent loop for revision.
+
+    Returns ``(should_retry, merged_issues, reason)``.
+    Deterministic guards (slop regex + module safety violations) always trigger
+    a revision even when the LLM critic gave a lenient score.
+    """
+    crit = critique_output if isinstance(critique_output, dict) else {}
+    merged: list[str] = []
+    for issue in crit.get("issues") or []:
+        if isinstance(issue, str) and issue in CRITIQUE_ISSUES and issue not in merged:
+            merged.append(issue)
+    if slop_hits and "slop_phrase" not in merged:
+        merged.append("slop_phrase")
+
+    safety_set = set(HIGH_PRIORITY_SAFETY_ISSUES)
+    if module_safety_rules:
+        safety_set.update(str(r) for r in module_safety_rules if r)
+
+    safety_hits = [i for i in merged if i in safety_set]
+    if safety_hits:
+        return True, merged, f"safety_violation:{','.join(safety_hits)}"
+    if slop_hits:
+        return True, merged, "slop_detected"
+    if bool(crit.get("needs_retry")):
+        return True, merged, "critic_needs_retry"
+    try:
+        score = int(crit.get("score", RETRY_SCORE_THRESHOLD))
+    except (TypeError, ValueError):
+        score = RETRY_SCORE_THRESHOLD
+    if score < RETRY_SCORE_THRESHOLD:
+        return True, merged, f"low_score:{score}"
+    return False, merged, "passed"
+
+
 def generate_step(
-    *, model: str, duration_ms: int, answer: str, prompt_hash: str,
+    *, model: str, duration_ms: int, answer: str, prompt_hash: str, attempt: int = 1,
 ) -> AgentStep:
     """Wrap a finished generation as a trace step."""
+    output = {
+        "length": len(answer),
+        "preview": answer[:160],
+        "prompt_hash": prompt_hash,
+    }
+    if attempt > 1:
+        output["attempt"] = attempt
     return AgentStep(
         step="generate",
         model=model,
         duration_ms=duration_ms,
         input_summary=f"prompt_hash={prompt_hash[:12]}",
+        output=output,
+        ok=True,
+    )
+
+
+def revise_step(
+    *,
+    model: str,
+    duration_ms: int,
+    attempt: int,
+    reasons: list[str],
+    answer: str,
+    prompt_hash: str,
+    ok: bool = True,
+    error: str | None = None,
+) -> AgentStep:
+    """Record a self-correction revision pass triggered by critique / slop checks."""
+    return AgentStep(
+        step="revise",
+        model=model,
+        duration_ms=duration_ms,
+        input_summary=f"attempt={attempt} issues={','.join(reasons) or 'quality'}",
         output={
+            "attempt": attempt,
+            "reasons": list(reasons),
             "length": len(answer),
             "preview": answer[:160],
             "prompt_hash": prompt_hash,
         },
-        ok=True,
+        ok=ok,
+        error=error,
+    )
+
+
+def fallback_step(
+    *,
+    from_backend: str,
+    to_backend: str,
+    duration_ms: int,
+    reason: str,
+    ok: bool = True,
+    error: str | None = None,
+) -> AgentStep:
+    """Record an in-loop runtime fallback (e.g. Ollama → OpenRouter or keep draft 1)."""
+    return AgentStep(
+        step="fallback",
+        model=to_backend,
+        duration_ms=duration_ms,
+        input_summary=f"{from_backend} -> {to_backend}",
+        output={
+            "from": from_backend,
+            "to": to_backend,
+            "reason": reason[:200],
+        },
+        ok=ok,
+        error=error,
     )

@@ -76,15 +76,17 @@ flowchart LR
 启动本地服务：
 
 ```bash
-python server.py
+python server.py              # 默认监听 localhost:8080
+python server.py --port 8082  # 自定义端口（也可通过 PORT 环境变量设置）
 ```
 
 打开页面：
 
-- 主应用：`http://localhost:8080/Three.html`
+- 主应用：`http://localhost:8080/`（自动跳转至 `Three.html`）
 - 强制鼠标模式：`http://localhost:8080/Three.html?control=mouse`
 - 强制摄像头模式：`http://localhost:8080/Three.html?control=camera`
 - 后台记录页：`http://localhost:8080/admin.html`
+- Agent 链路页：`http://localhost:8080/telemetry.html`
 - 健康检查：`http://localhost:8080/api/health`
 
 如果需要保存历史记录，请通过 `python server.py` 启动服务后访问页面；直接双击 `Three.html` 只能运行静态页面，不能写入 SQLite。
@@ -392,33 +394,18 @@ python -m evals --limit 3
 
 ## 测试
 
-运行 JavaScript 行为测试：
+一键运行全部测试（Python 单元测试 + JS 语法检查 + 全部 JS 行为测试）：
 
 ```bash
-node tests/test_mouse_interaction.js
-node tests/test_main_ui_state.js
-node tests/test_spread_layout.js
-node tests/test_spread_templates.js
-node tests/test_reading_replay.js
-node tests/test_admin_helpers.js
-node tests/test_deck_order.js
-node tests/test_daily_draw.js
-node tests/test_input_mode.js
-node tests/test_reading_orientation.js
-node tests/test_interpret.js      # AI 解读 SSE 解析 + 错误态
+python scripts/run_tests.py
 ```
 
-运行 Python 测试：
+也可以按需单独运行：
 
 ```bash
-python -m unittest tests.test_server -v
-python -m unittest tests.test_interpret_service -v  # 25 个解读 service 测试
-```
-
-检查 JavaScript 语法：
-
-```powershell
-Get-ChildItem js -Filter *.js | ForEach-Object { node --check $_.FullName }
+python -m unittest discover -s tests -v
+node tests/test_consultation_flow.js
+node tests/test_interpret.js
 ```
 
 

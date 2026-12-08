@@ -131,16 +131,28 @@ and no `agent_steps` rows are written — fast path stays fast.
 - Buffer is accumulated in `interpret_reading_stream`'s `finally` block,
   so even on client disconnect the partial result + trace are persisted.
 
-### 3.4 Critique
+### 3.4 Critique, Self-Correction & In-Loop Fallback
 
-- Runs **after** the stream completes — never blocks the user.
-- Another JSON-mode Ollama call (`num_predict: 200`).
-- Output: `{score: 0..10, issues: [...], needs_retry: bool, summary: str}`.
-- `issues` is filtered against `CRITIQUE_ISSUES` closed vocab
-  (`off_topic`, `missing_card`, `slop_phrase`, `too_short`,
-  `too_listy`, `platitude`).
+- Runs **inside** the bounded agent loop (`max_retries = 1` by default) after
+  each generation pass, combined with deterministic `detect_slop()` regex checks
+  and module safety rules (`mind_reading`, `fear_escalation`, `fatalism`,
+  `high_stakes_overreach`).
+- `interpret_agent.should_retry_critique()` triggers a targeted revision pass
+  (`build_revision_messages()`) whenever safety rules fire, slop is detected,
+  `needs_retry` is true, or `score < 5`.
+- **Zero-blanking SSE revision UX**: during review & revision warm-up, the UI
+  keeps showing draft 1 with status updates (`{"stage": "critique"|"revise"}`).
+  Only when attempt 2 yields its **first token** does the server emit
+  `{"reset": true, ...}` followed by the revised stream. If attempt 2 fails
+  before emitting tokens, the loop logs a failed `revise` + `fallback` step and
+  gracefully preserves draft 1.
+- **In-loop runtime backend fallback**: if local Ollama raises
+  `InterpretBackendError` before emitting any token (e.g. crashed during the
+  health-probe TTL window) and an OpenRouter key is configured, the loop clears
+  the health cache, records a `fallback` step, switches to OpenRouter, and
+  continues seamlessly without failing the user request.
 - Critic is **skipped when backend is OpenRouter** to avoid doubling
-  cloud spend on every interpretation.
+  cloud spend on every interpretation (deterministic slop checks still apply).
 
 ### 3.5 Trace persistence
 
@@ -329,10 +341,9 @@ production path can achieve, not necessarily what it currently does.
 The telemetry viewer (`telemetry.html`) is the production-path
 ground truth — when in doubt, check a real reading's trace there.
 
-### 10.2 · Health-probe latency caching
+### 10.2 · Health-probe latency caching (Resolved)
 
-`check_ollama_health()` runs on every stream start (5s timeout). With both
-qwen2.5:7b and nomic-embed-text installed, `/api/tags` takes ~2s and pays
-that on every interpret. A short-TTL cache (e.g. 10–30s) would cut p50
-stream-start latency from ~2s to <50ms on warm paths without making
-the "is Ollama still alive?" answer too stale to trust.
+`check_ollama_health()` now caches probe results per `(url, model)` for
+`OLLAMA_HEALTH_CACHE_TTL_S` (15 s) with automatic invalidation whenever
+`ollama_url`, `ollama_model`, or `backend` settings are updated. Warm
+stream-start paths avoid paying the ~2 s `/api/tags` round-trip.

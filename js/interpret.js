@@ -380,6 +380,26 @@
                         break;
                     }
                     if (event.done) break;
+                    if (event.reset) {
+                        result.textContent = '';
+                        totalChars = 0;
+                        status.textContent = '自检触发重修，正在输出修正版 / Streaming revised reading…';
+                        continue;
+                    }
+                    if (event.stage) {
+                        if (event.stage === 'classify') {
+                            status.textContent = '正在分析问题主题与语境 / Classifying question…';
+                        } else if (event.stage === 'retrieve') {
+                            status.textContent = '正在检索牌面语料 / Retrieving card meanings…';
+                        } else if (event.stage === 'critique') {
+                            status.textContent = '正在自检质量与安全边界 / Self-reviewing…';
+                        } else if (event.stage === 'revise') {
+                            status.textContent = '审查发现可优化项，正在自动重修 / Refining draft…';
+                        } else if (event.stage === 'fallback') {
+                            status.textContent = '已触发自动回退，继续生成 / Fallback activated…';
+                        }
+                        continue;
+                    }
                     if (event.chunk) {
                         result.append(event.chunk);
                         totalChars += event.chunk.length;

@@ -53,8 +53,10 @@ function applyThemeLights(theme) {
  */
 function applyThemeCardBacks(theme) {
     const isLight = theme === 'light';
+    const visited = new Set();
     const tuneBack = mat => {
-        if (!mat) return;
+        if (!mat || visited.has(mat)) return;
+        visited.add(mat);
         if (isLight) {
             // Push the back hard toward white + saturated blue:
             //   color: pure white so the texture's full brightness shows
@@ -101,7 +103,7 @@ function init() {
     if (THREE.SRGBColorSpace) renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 0.98;
-    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.enabled = false;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     document.getElementById('canvas-container').appendChild(renderer.domElement);
 
@@ -110,7 +112,7 @@ function init() {
     _frontLight = new THREE.DirectionalLight(0xffc57d, 1.52);
     _frontLight.position.set(-3.8, 6.2, 9.2);
     _frontLight.castShadow = true;
-    _frontLight.shadow.mapSize.set(3072, 3072);
+    _frontLight.shadow.mapSize.set(1024, 1024);
     _frontLight.shadow.camera.left = -14;
     _frontLight.shadow.camera.right = 14;
     _frontLight.shadow.camera.top = 8;
@@ -370,28 +372,51 @@ function onResize() {
     renderer.setSize(window.innerWidth, window.innerHeight);
 }
 
+const _glowColorActive = new THREE.Color(0x4a330b);
+const _glowColorIdle = new THREE.Color(0x17100a);
+const _glowEmissiveActive = new THREE.Color(0x221504);
+const _glowEmissiveIdle = new THREE.Color(0x0e0502);
+const _faceUpCards = [];
+let _tabHidden = typeof document !== 'undefined' && Boolean(document.hidden);
+
+if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+        _tabHidden = Boolean(document.hidden);
+    });
+}
+
 function updateInteractiveGlow() {
+    const count = activeCards.length;
+    if (count === 0) return;
     const pulse = (Math.sin(Date.now() * 0.004) + 1) * 0.5;
-    activeCards.forEach(card => {
-        if (!Array.isArray(card.material)) return;
-        const active = card.userData.state === 'HELD' || card.userData.state === 'IDLE' || card.userData.state === 'MOUSE_PREVIEW';
-        const target = new THREE.Color(active ? 0x4a330b : 0x17100a);
+    const activeAlpha = 0.035 + pulse * 0.012;
+    const activeEmissiveAlpha = 0.03 + pulse * 0.012;
+    for (let i = 0; i < count; i++) {
+        const card = activeCards[i];
+        const mats = card.material;
+        if (!Array.isArray(mats)) continue;
+        const st = card.userData.state;
+        const active = st === 'HELD' || st === 'IDLE' || st === 'MOUSE_PREVIEW';
+        const targetColor = active ? _glowColorActive : _glowColorIdle;
+        const targetEmissive = active ? _glowEmissiveActive : _glowEmissiveIdle;
+        const cAlpha = active ? activeAlpha : 0.035;
+        const eAlpha = active ? activeEmissiveAlpha : 0.04;
         for (let index = 0; index < 4; index += 1) {
-            if (card.material[index] && card.material[index].color) {
-                card.material[index].color.lerp(target, active ? 0.035 + pulse * 0.012 : 0.035);
-                if (card.material[index].emissive) {
-                    card.material[index].emissive.lerp(
-                        new THREE.Color(active ? 0x221504 : 0x0e0502),
-                        active ? 0.03 + pulse * 0.012 : 0.04
-                    );
+            const m = mats[index];
+            if (m && m.color) {
+                m.color.lerp(targetColor, cAlpha);
+                if (m.emissive) {
+                    m.emissive.lerp(targetEmissive, eAlpha);
                 }
             }
         }
-    });
+    }
 }
 
 function animate() {
     requestAnimationFrame(animate);
+    if (_tabHidden) return;
+
     if (activeInputMode === 'mouse') {
         if (spreadState === 'ACTIVE' || spreadState === 'ENTERING') updateDealingCards();
     } else if (isGestureReady) {
@@ -401,17 +426,26 @@ function animate() {
     updateParticles();
     updateInteractiveGlow();
 
+    // Only pay for the shadow-map pass when shadow-casting spread cards are active.
+    const needsShadows = activeCards.length > 0;
+    if (renderer.shadowMap.enabled !== needsShadows) {
+        renderer.shadowMap.enabled = needsShadows;
+    }
+
     if (spreadState === 'IDLE' && idleHeldCard) {
         _showLabelForCard(idleHeldCard, 1.0);
         if (typeof clearAllCardLabels === 'function') clearAllCardLabels();
     } else if (spreadState === 'ACTIVE') {
         hideIdleLabel();
-        const faceUp = activeCards.filter(c =>
-            c.userData.state === 'MOUSE_PREVIEW'
-            || c.userData.state === 'HELD'
-            || c.userData.state === 'MOUSE_CONFIRMING'
-        );
-        if (typeof syncCardLabels === 'function') syncCardLabels(faceUp, 3.5);
+        _faceUpCards.length = 0;
+        for (let i = 0; i < activeCards.length; i++) {
+            const c = activeCards[i];
+            const st = c.userData.state;
+            if (st === 'MOUSE_PREVIEW' || st === 'HELD' || st === 'MOUSE_CONFIRMING') {
+                _faceUpCards.push(c);
+            }
+        }
+        if (typeof syncCardLabels === 'function') syncCardLabels(_faceUpCards, 3.5);
     } else {
         hideIdleLabel();
         if (typeof clearAllCardLabels === 'function') clearAllCardLabels();

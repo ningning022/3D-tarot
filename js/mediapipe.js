@@ -30,7 +30,66 @@ function stopMediaPipeCamera() {
     }
 }
 
+let _mediaPipeLoadPromise = null;
+
+function _loadExternalScript(src) {
+    return new Promise((resolve, reject) => {
+        const existing = document.querySelector(`script[src="${src}"]`);
+        if (existing) {
+            if (existing.dataset.loaded === 'true') {
+                resolve();
+                return;
+            }
+            existing.addEventListener('load', () => resolve(), { once: true });
+            existing.addEventListener('error', () => reject(new Error(`Failed to load ${src}`)), { once: true });
+            return;
+        }
+        const script = document.createElement('script');
+        script.src = src;
+        script.async = true;
+        script.onload = () => {
+            script.dataset.loaded = 'true';
+            resolve();
+        };
+        script.onerror = () => reject(new Error(`Failed to load ${src}`));
+        document.head.appendChild(script);
+    });
+}
+
+function loadMediaPipeScripts() {
+    if (typeof Hands !== 'undefined' && typeof Camera !== 'undefined') {
+        return Promise.resolve();
+    }
+    if (!_mediaPipeLoadPromise) {
+        _mediaPipeLoadPromise = Promise.all([
+            _loadExternalScript('https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js'),
+            _loadExternalScript('https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js')
+        ]).catch(err => {
+            _mediaPipeLoadPromise = null;
+            throw err;
+        });
+    }
+    return _mediaPipeLoadPromise;
+}
+
 async function initMediaPipe() {
+    const statusEl = document.getElementById('status');
+    const gestureEl = document.getElementById('gesture-active');
+    if (typeof Hands === 'undefined' || typeof Camera === 'undefined') {
+        if (statusEl) statusEl.innerText = '正在加载手势引擎 / Loading MediaPipe...';
+        try {
+            await loadMediaPipeScripts();
+        } catch (err) {
+            if (statusEl) statusEl.innerText = '手势引擎加载失败 / MediaPipe unavailable - switch to Mouse Mode';
+            if (gestureEl) gestureEl.innerText = '请选择鼠标模式 / Choose Mouse Mode';
+            const chooser = document.getElementById('control-chooser');
+            if (chooser) chooser.style.display = 'block';
+            return;
+        }
+        if (typeof activeInputMode !== 'undefined' && activeInputMode !== 'camera') {
+            return;
+        }
+    }
     const videoElement = document.getElementById('video-input');
     const hands = new Hands({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` });
 

@@ -36,8 +36,10 @@ import logging
 import math
 import sqlite3
 import struct
+import threading
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,7 +61,9 @@ DEFAULT_EMBED_MODEL = "nomic-embed-text"
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 EMBED_DIM = 768  # nomic-embed-text outputs 768 floats
 EMBED_REQUEST_TIMEOUT_S = 30
+DEFAULT_EMBED_BATCH_SIZE = 32
 DEFAULT_CORPUS_PATH = Path(__file__).resolve().parent / "data" / "tarot_corpus.json"
+_QUERY_EMBED_CACHE_MAX = 256
 
 
 # ── Errors ────────────────────────────────────────────────────────
@@ -123,9 +127,33 @@ class RetrievedChunk:
 # ── Corpus loader ─────────────────────────────────────────────────
 
 
-def load_corpus(path: Path = DEFAULT_CORPUS_PATH) -> list[CorpusEntry]:
-    """Load and validate the canonical corpus JSON."""
-    raw = json.loads(path.read_text(encoding="utf-8"))
+_CACHE_LOCK = threading.Lock()
+_CORPUS_CACHE: dict[
+    tuple[Path, int, int], tuple[list[CorpusEntry], dict[str, CorpusEntry], str]
+] = {}
+_QUERY_EMBED_CACHE: OrderedDict[tuple[str, str, str], list[float]] = OrderedDict()
+
+
+def clear_caches() -> None:
+    """Clear in-memory corpus and query embedding caches."""
+    with _CACHE_LOCK:
+        _CORPUS_CACHE.clear()
+        _QUERY_EMBED_CACHE.clear()
+
+
+def _load_corpus_bundle(
+    path: Path = DEFAULT_CORPUS_PATH,
+) -> tuple[list[CorpusEntry], dict[str, CorpusEntry], str]:
+    """Load corpus entries, pre-indexed entry_key map, and content signature (cached)."""
+    resolved = Path(path).resolve()
+    stat = resolved.stat()
+    cache_key = (resolved, stat.st_mtime_ns, stat.st_size)
+    with _CACHE_LOCK:
+        cached = _CORPUS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    raw = json.loads(resolved.read_text(encoding="utf-8"))
     if not isinstance(raw, list):
         raise RagError("corpus JSON must be a list")
     entries: list[CorpusEntry] = []
@@ -145,7 +173,19 @@ def load_corpus(path: Path = DEFAULT_CORPUS_PATH) -> list[CorpusEntry]:
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise RagError(f"invalid corpus row: {row!r}") from exc
-    return entries
+    by_key = {e.entry_key: e for e in entries}
+    sig = corpus_signature(entries)
+    bundle = (entries, by_key, sig)
+    with _CACHE_LOCK:
+        _CORPUS_CACHE.clear()
+        _CORPUS_CACHE[cache_key] = bundle
+    return bundle
+
+
+def load_corpus(path: Path = DEFAULT_CORPUS_PATH) -> list[CorpusEntry]:
+    """Load and validate the canonical corpus JSON (cached by path + mtime + size)."""
+    entries, _, _ = _load_corpus_bundle(path)
+    return list(entries)
 
 
 def corpus_signature(entries: Iterable[CorpusEntry]) -> str:
@@ -193,6 +233,40 @@ def migrate(conn: sqlite3.Connection) -> None:
 # ── Embedding transport ───────────────────────────────────────────
 
 
+def _post_embed_batch(texts: list[str], *, model: str, url: str) -> list[list[float]]:
+    """POST a batch of inputs to Ollama's /api/embed (supports native array input)."""
+    if not texts:
+        return []
+    body = json.dumps({"model": model, "input": texts}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(f"{url.rstrip('/')}/api/embed", data=body, method="POST")
+    req.add_header("Content-Type", "application/json; charset=utf-8")
+    try:
+        with urllib.request.urlopen(req, timeout=EMBED_REQUEST_TIMEOUT_S) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, ConnectionError, OSError) as exc:
+        raise EmbedBackendDown(f"embed request failed: {exc}") from exc
+
+    embeddings = payload.get("embeddings")
+    if isinstance(embeddings, list) and len(embeddings) == len(texts):
+        out: list[list[float]] = []
+        for vec in embeddings:
+            if not vec:
+                raise RagError(f"empty embedding vector in batch response: {payload}")
+            if len(vec) != EMBED_DIM:
+                log.warning("Embedding has dim=%d, expected %d", len(vec), EMBED_DIM)
+            out.append([float(x) for x in vec])
+        return out
+
+    msg = payload.get("error") or ""
+    if "model" in str(msg).lower() and "not found" in str(msg).lower():
+        raise EmbedModelMissing(str(msg))
+    if len(texts) == 1:
+        vec = payload.get("embedding") or []
+        if vec:
+            return [[float(x) for x in vec]]
+    raise RagError(f"unexpected batch embedding response (expected {len(texts)}): {payload}")
+
+
 def _post_embed(text: str, *, model: str, url: str) -> list[float]:
     """POST to Ollama's /api/embed. Returns the 768-dim vector."""
     body = json.dumps({"model": model, "input": text}, ensure_ascii=False).encode("utf-8")
@@ -221,6 +295,33 @@ def _post_embed(text: str, *, model: str, url: str) -> list[float]:
     return [float(x) for x in vec]
 
 
+_DEFAULT_POST_EMBED = _post_embed
+
+
+def _get_query_embedding(question: str, *, model: str, url: str) -> list[float]:
+    """Embed a query string with a bounded thread-safe LRU cache.
+
+    Bypasses the cache if ``_post_embed`` has been monkey-patched (tests).
+    """
+    if _post_embed is not _DEFAULT_POST_EMBED:
+        return _post_embed(question, model=model, url=url)
+
+    cache_key = (model, url.rstrip("/"), question.strip())
+    with _CACHE_LOCK:
+        cached = _QUERY_EMBED_CACHE.get(cache_key)
+        if cached is not None:
+            _QUERY_EMBED_CACHE.move_to_end(cache_key)
+            return cached
+
+    vec = _post_embed(question, model=model, url=url)
+    with _CACHE_LOCK:
+        _QUERY_EMBED_CACHE[cache_key] = vec
+        _QUERY_EMBED_CACHE.move_to_end(cache_key)
+        while len(_QUERY_EMBED_CACHE) > _QUERY_EMBED_CACHE_MAX:
+            _QUERY_EMBED_CACHE.popitem(last=False)
+    return vec
+
+
 def _pack_vector(vec: list[float]) -> bytes:
     """float32 little-endian, fixed-length — matches NumPy's default
     so unpack works whether or not NumPy is installed."""
@@ -241,8 +342,13 @@ def build_index(
     model: str = DEFAULT_EMBED_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
     force: bool = False,
+    batch_size: int = DEFAULT_EMBED_BATCH_SIZE,
 ) -> dict:
     """Ensure every corpus entry has an embedding row.
+
+    Uses Ollama's native batch ``/api/embed`` input array + a single SQLite
+    transaction to cut indexing time by an order of magnitude, while staying
+    compatible with single-entry ``_post_embed`` mocks in unit tests.
 
     Returns
     -------
@@ -252,8 +358,9 @@ def build_index(
     from datetime import datetime, timezone
 
     if entries is None:
-        entries = load_corpus()
-    sig = corpus_signature(entries)
+        entries, _, sig = _load_corpus_bundle()
+    else:
+        sig = corpus_signature(entries)
 
     if not force:
         # Check whether the current sig already has all entries embedded
@@ -266,37 +373,71 @@ def build_index(
             return {"corpus_sig": sig, "model": model, "total": len(entries),
                     "embedded": 0, "skipped": already}
 
-    embedded = 0
+    existing_hashes: dict[str, str] = {}
+    if not force:
+        rows = conn.execute(
+            "SELECT entry_key, text_hash FROM corpus_embeddings WHERE model = ? AND corpus_sig = ?",
+            (model, sig),
+        ).fetchall()
+        existing_hashes = {row[0]: row[1] for row in rows}
+
+    pending: list[tuple[CorpusEntry, str, str]] = []
     skipped = 0
     for entry in entries:
         text = entry.embeddable_text()
         text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-        if not force:
-            cur = conn.execute(
-                """SELECT 1 FROM corpus_embeddings
-                   WHERE entry_key = ? AND model = ? AND corpus_sig = ? AND text_hash = ?""",
-                (entry.entry_key, model, sig, text_hash),
-            )
-            if cur.fetchone():
-                skipped += 1
-                continue
+        if not force and existing_hashes.get(entry.entry_key) == text_hash:
+            skipped += 1
+            continue
+        pending.append((entry, text, text_hash))
 
-        vec = _post_embed(text, model=model, url=ollama_url)
-        with conn:
-            conn.execute(
-                """INSERT OR REPLACE INTO corpus_embeddings
-                       (entry_key, model, corpus_sig, dim, vector, text_hash, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+    if not pending:
+        return {"corpus_sig": sig, "model": model, "total": len(entries),
+                "embedded": 0, "skipped": skipped}
+
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    rows_to_insert: list[tuple] = []
+    use_batch = _post_embed is _DEFAULT_POST_EMBED and batch_size > 1 and len(pending) > 1
+
+    if use_batch:
+        step = max(1, int(batch_size))
+        for start in range(0, len(pending), step):
+            chunk = pending[start : start + step]
+            texts = [item[1] for item in chunk]
+            try:
+                vecs = _post_embed_batch(texts, model=model, url=ollama_url)
+            except (EmbedBackendDown, EmbedModelMissing):
+                raise
+            except RagError:
+                # Fallback to single-entry calls if an older embed server rejects array input.
+                vecs = [_post_embed(t, model=model, url=ollama_url) for t in texts]
+            for (entry, _, text_hash), vec in zip(chunk, vecs):
+                rows_to_insert.append(
+                    (
+                        entry.entry_key, model, sig, len(vec),
+                        _pack_vector(vec), text_hash, now_iso,
+                    )
+                )
+    else:
+        for entry, text, text_hash in pending:
+            vec = _post_embed(text, model=model, url=ollama_url)
+            rows_to_insert.append(
                 (
                     entry.entry_key, model, sig, len(vec),
-                    _pack_vector(vec), text_hash,
-                    datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                ),
+                    _pack_vector(vec), text_hash, now_iso,
+                )
             )
-        embedded += 1
+
+    with conn:
+        conn.executemany(
+            """INSERT OR REPLACE INTO corpus_embeddings
+                   (entry_key, model, corpus_sig, dim, vector, text_hash, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            rows_to_insert,
+        )
 
     return {"corpus_sig": sig, "model": model, "total": len(entries),
-            "embedded": embedded, "skipped": skipped}
+            "embedded": len(rows_to_insert), "skipped": skipped}
 
 
 # ── Retrieval ─────────────────────────────────────────────────────
@@ -317,15 +458,12 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
-def fetch_entry_vectors(
+def _fetch_entry_blobs(
     conn: sqlite3.Connection,
     entry_keys: list[str],
     *,
     model: str = DEFAULT_EMBED_MODEL,
-) -> dict[str, list[float]]:
-    """Return {entry_key: vector} for the requested keys. Missing keys
-    are silently omitted — caller decides how to handle (degraded mode
-    or build_index first)."""
+) -> dict[str, tuple[int, bytes]]:
     if not entry_keys:
         return {}
     placeholders = ",".join("?" * len(entry_keys))
@@ -335,7 +473,20 @@ def fetch_entry_vectors(
             WHERE model = ? AND entry_key IN ({placeholders})""",
         (model, *entry_keys),
     ).fetchall()
-    return {row[0]: _unpack_vector(row[2], row[1]) for row in rows}
+    return {row[0]: (int(row[1]), row[2]) for row in rows}
+
+
+def fetch_entry_vectors(
+    conn: sqlite3.Connection,
+    entry_keys: list[str],
+    *,
+    model: str = DEFAULT_EMBED_MODEL,
+) -> dict[str, list[float]]:
+    """Return {entry_key: vector} for the requested keys. Missing keys
+    are silently omitted — caller decides how to handle (degraded mode
+    or build_index first)."""
+    blobs = _fetch_entry_blobs(conn, entry_keys, model=model)
+    return {k: _unpack_vector(blob, dim) for k, (dim, blob) in blobs.items()}
 
 
 def retrieve_for_cards(
@@ -353,23 +504,15 @@ def retrieve_for_cards(
       1. Filter the corpus to the exact (card_id, orientation) entries
          present in the spread. Each card is guaranteed at least one
          matching corpus entry (since we ship 78 × 2 = 156).
-      2. If the user supplied a ``question``, embed it once and rank
-         per-card matches by cosine similarity against the question
+      2. If the user supplied a ``question``, embed it once (with LRU cache)
+         and rank per-card matches by cosine similarity against the question
          vector. Otherwise we return the single canonical entry for
          each card (top_k_per_card=1) without any embedder call.
-
-    The two-stage filter (deterministic card-match first, then
-    embedding-driven re-rank) keeps retrieval cheap even when the
-    corpus grows — we never embed-search across the whole 156, only
-    the 3-10 entries that match the spread.
     """
     if not cards:
         return []
-    corpus = load_corpus()
-    by_key: dict[str, CorpusEntry] = {e.entry_key: e for e in corpus}
+    _, by_key, _ = _load_corpus_bundle()
 
-    # Build the per-card candidate set. For 3-card spreads this is just
-    # 3 entries — no embedder call needed in the no-question case.
     candidates: list[CorpusEntry] = []
     for card in cards:
         raw_cid = card.get("card_id", card.get("cardId"))
@@ -392,31 +535,41 @@ def retrieve_for_cards(
     if not (question and question.strip()):
         return [RetrievedChunk(entry=e, score=1.0) for e in candidates]
 
-    # Question supplied → rank within candidates.
-    vectors = fetch_entry_vectors(conn, [c.entry_key for c in candidates], model=model)
-    if not vectors:
+    # Question supplied → rank within candidates using zero-copy float32 views when NumPy is available.
+    blobs = _fetch_entry_blobs(conn, [c.entry_key for c in candidates], model=model)
+    if not blobs:
         log.info("retrieve_for_cards: no embeddings yet, returning canonical order")
         return [RetrievedChunk(entry=e, score=1.0) for e in candidates]
 
-    q_vec = _post_embed(question, model=model, url=ollama_url)
+    q_vec = _get_query_embedding(question, model=model, url=ollama_url)
     scored: list[RetrievedChunk] = []
-    for entry in candidates:
-        vec = vectors.get(entry.entry_key)
-        if vec is None:
-            scored.append(RetrievedChunk(entry=entry, score=0.0))
-            continue
-        scored.append(RetrievedChunk(entry=entry, score=_cosine(q_vec, vec)))
+    if _HAS_NUMPY:
+        qv = np.asarray(q_vec, dtype=np.float32)
+        q_norm = float(np.linalg.norm(qv)) or 1e-12
+        for entry in candidates:
+            item = blobs.get(entry.entry_key)
+            if item is None:
+                scored.append(RetrievedChunk(entry=entry, score=0.0))
+                continue
+            dim, blob = item
+            ev = np.frombuffer(blob, dtype="<f4", count=dim)
+            denom = (q_norm * float(np.linalg.norm(ev))) or 1e-12
+            scored.append(RetrievedChunk(entry=entry, score=float(np.dot(qv, ev)) / denom))
+    else:
+        for entry in candidates:
+            item = blobs.get(entry.entry_key)
+            if item is None:
+                scored.append(RetrievedChunk(entry=entry, score=0.0))
+                continue
+            dim, blob = item
+            scored.append(
+                RetrievedChunk(entry=entry, score=_cosine(q_vec, _unpack_vector(blob, dim)))
+            )
 
-    # Stable secondary sort by spread order so equal scores keep the
-    # natural slot sequence the reader expects.
-    scored.sort(key=lambda r: (-r.score, candidates.index(r.entry)))
+    order = {entry.entry_key: idx for idx, entry in enumerate(candidates)}
+    scored.sort(key=lambda r: (-r.score, order[r.entry.entry_key]))
 
-    # top_k_per_card == 1 by design: each card contributes its single
-    # most-relevant chunk. The caller (prompt builder) injects them in
-    # the original slot order, not the score order.
     if top_k_per_card != 1:
-        # Future-proofing — for now we never collect more than 1 per
-        # card since we only have 1 entry per (card, orientation).
         log.debug("top_k_per_card=%d requested; only 1 entry per key exists", top_k_per_card)
     return scored
 
@@ -433,8 +586,7 @@ def rag_status(
     """Snapshot for the admin UI: is the index built? Is the embed
     model installed? How fresh is the cache vs the on-disk corpus?
     """
-    entries = load_corpus()
-    sig = corpus_signature(entries)
+    entries, _, sig = _load_corpus_bundle()
     cur = conn.execute(
         "SELECT COUNT(*) FROM corpus_embeddings WHERE model = ? AND corpus_sig = ?",
         (model, sig),

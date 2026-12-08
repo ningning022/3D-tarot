@@ -16,6 +16,48 @@ const _wq = new THREE.Quaternion();
 const _heldTarget = new THREE.Vector3();
 const _scaleTarget = new THREE.Vector3();
 const _cascadeTarget = new THREE.Vector3();
+const _projVec = new THREE.Vector3();
+
+// Shared GPU resources for the 78-card idle cascade (1 geometry + 4 materials
+// instead of 78 geometries + 468 materials + 78 texture lookups).
+let _idleSharedGeo = null;
+let _idleEdgeMat = null;
+let _idleEdgePinchedMat = null;
+let _idleBackMat = null;
+let _idleFrontPlaceholderMat = null;
+let _idleMeshCache = [];
+
+function _ensureIdleSharedResources() {
+    if (!_idleSharedGeo) {
+        _idleSharedGeo = new THREE.BoxGeometry(0.6, 1.0, 0.04);
+        _idleSharedGeo.userData = { shared: true };
+    }
+    if (!_idleEdgeMat) {
+        _idleEdgeMat = new THREE.MeshStandardMaterial({ color: 0x0d0d0d });
+        _idleEdgeMat.userData = { shared: true };
+    }
+    if (!_idleEdgePinchedMat) {
+        _idleEdgePinchedMat = new THREE.MeshStandardMaterial({ color: 0x4a3500 });
+        _idleEdgePinchedMat.userData = { shared: true };
+    }
+    if (!_idleBackMat) {
+        _idleBackMat = new THREE.MeshStandardMaterial({
+            map: makeRoundedTexture(CARD_BACK, 0.6, 1.0, 0.08)
+        });
+        _idleBackMat.userData = { shared: true };
+    }
+    if (!_idleFrontPlaceholderMat) {
+        _idleFrontPlaceholderMat = new THREE.MeshStandardMaterial({ color: 0x060606 });
+        _idleFrontPlaceholderMat.userData = { shared: true };
+    }
+}
+
+function getIdleCardMeshes() {
+    if (_idleMeshCache.length !== idleCards.length) {
+        _idleMeshCache = idleCards.map(c => c.mesh);
+    }
+    return _idleMeshCache;
+}
 
 /**
  * Build the diagonal cascade of card meshes. Each card lives in a
@@ -23,6 +65,7 @@ const _cascadeTarget = new THREE.Vector3();
  * cascade scrolls as a whole when carouselVelocity changes.
  */
 function createIdleFan() {
+    _ensureIdleSharedResources();
     const group = new THREE.Group();
     // Anchor the cascade just in front of the camera. The camera sits at
     // (0, -1.7, 11.2) and looks at (0, -0.55, 0), so z ≈ 6 puts the active
@@ -35,20 +78,20 @@ function createIdleFan() {
         ? DeckOrder.createShuffledDeckOrder(deckCount)
         : Array.from({ length: deckCount }, (_, index) => index);
 
+    _idleMeshCache = [];
     for (let i = 0; i < displayOrder.length; i++) {
         const cardIndex = displayOrder[i];
         const cardDef = FULL_DECK[cardIndex];
-        const geo = new THREE.BoxGeometry(0.6, 1.0, 0.04);
         const mats = [
-            new THREE.MeshStandardMaterial({ color: 0x0d0d0d }),
-            new THREE.MeshStandardMaterial({ color: 0x0d0d0d }),
-            new THREE.MeshStandardMaterial({ color: 0x0d0d0d }),
-            new THREE.MeshStandardMaterial({ color: 0x0d0d0d }),
+            _idleEdgeMat,
+            _idleEdgeMat,
+            _idleEdgeMat,
+            _idleEdgeMat,
             // +Z face = card back, points toward the user
-            new THREE.MeshStandardMaterial({ map: makeRoundedTexture(CARD_BACK, 0.6, 1.0, 0.08) }),
-            new THREE.MeshStandardMaterial({ color: 0x060606 })
+            _idleBackMat,
+            _idleFrontPlaceholderMat
         ];
-        const mesh = new THREE.Mesh(geo, mats);
+        const mesh = new THREE.Mesh(_idleSharedGeo, mats);
         // No shadows in the cascade: with cards overlapping at small Z
         // offsets, cast shadows pile up into a muddy halo. The
         // .stage-frame-glow CSS overlay supplies the only depth cue.
@@ -63,8 +106,10 @@ function createIdleFan() {
         mesh.userData.zh = cardDef.zh;
         mesh.userData.en = cardDef.en;
         mesh.userData.isPinched = false;
+        mesh.userData._pinchedRimApplied = false;
         group.add(mesh);
         idleCards.push({ mesh, group });
+        _idleMeshCache.push(mesh);
     }
     // Apply the active theme to the freshly-created card backs so
     // they spawn with the correct vibrancy on first paint.
@@ -81,9 +126,10 @@ function createIdleFan() {
  * legacy reads of it stay continuous.
  */
 function updateIdleFan() {
-    if (idleCards.length === 0) return;
-    const group = idleCards[0] && idleCards[0].group;
     const total = idleCards.length;
+    if (total === 0) return;
+    const group = idleCards[0] && idleCards[0].group;
+    const halfTotal = total * 0.5;
 
     // Self-drift in IDLE; suppressed once a card is held or the user
     // is dragging via TWO_FINGER (spread.js writes carouselVelocity).
@@ -96,19 +142,17 @@ function updateIdleFan() {
         carouselVelocity += (CASCADE_SCROLL_BASE - carouselVelocity) * 0.04;
     }
 
-    idleCards.forEach(({ mesh }) => {
-        if (mesh.userData.dismissing) {
-            mesh.position.addScaledVector(mesh.userData.dismissVel, 1);
-            mesh.userData.dismissVel.y += 0.005;
-            mesh.userData.dismissAlpha -= 0.035;
-            const a = Math.max(0, mesh.userData.dismissAlpha);
-            mesh.traverse(obj => {
-                if (obj.isMesh && obj.material) {
-                    obj.material.transparent = true;
-                    obj.material.opacity = a;
-                }
-            });
-            return;
+    for (let i = 0; i < total; i++) {
+        const mesh = idleCards[i].mesh;
+        const ud = mesh.userData;
+
+        if (ud.dismissing) {
+            mesh.position.addScaledVector(ud.dismissVel, 1);
+            ud.dismissVel.y += 0.005;
+            ud.dismissAlpha -= 0.035;
+            const s = Math.max(0.001, ud.dismissAlpha);
+            mesh.scale.setScalar(CASCADE_BASE_SCALE * s);
+            continue;
         }
 
         if (mesh === idleHeldCard) {
@@ -121,22 +165,23 @@ function updateIdleFan() {
             // Flip the front face toward the camera; reverse the orientation
             // via z-rotation when the card was drawn upside down.
             mesh.rotation.y = THREE.MathUtils.lerp(mesh.rotation.y, Math.PI, 0.12);
-            const targetRZ = mesh.userData.isReversed ? Math.PI : 0;
+            const targetRZ = ud.isReversed ? Math.PI : 0;
             mesh.rotation.z = THREE.MathUtils.lerp(mesh.rotation.z, targetRZ, 0.12);
-            return;
+            continue;
         }
 
         // Wrap the delta into [-total/2, +total/2) so cards always pick
         // the shortest path back to their slot.
-        let delta = mesh.userData.cascadeIndex - fanAngle;
-        if (delta > total / 2) delta -= total;
-        if (delta < -total / 2) delta += total;
+        let delta = ud.cascadeIndex - fanAngle;
+        if (delta > halfTotal) delta -= total;
+        if (delta < -halfTotal) delta += total;
 
         // Cull cards that are far from the visible window. Setting
         // mesh.visible to false skips them in raycasting and rendering.
-        const absDelta = Math.abs(delta);
-        mesh.visible = absDelta < CASCADE_VISIBLE;
-        if (!mesh.visible) return;
+        const absDelta = delta < 0 ? -delta : delta;
+        const isVisible = absDelta < CASCADE_VISIBLE;
+        mesh.visible = isVisible;
+        if (!isVisible) continue;
 
         // Diagonal slot position. Closer-to-center cards sit a hair
         // forward in Z so the overlap reads as depth, not flatness.
@@ -165,21 +210,23 @@ function updateIdleFan() {
         mesh.rotation.y = THREE.MathUtils.lerp(mesh.rotation.y, CASCADE_TILT, 0.12);
         mesh.rotation.z = THREE.MathUtils.lerp(mesh.rotation.z, 0, 0.12);
 
-        // Previously-inspected cards keep a faint gold rim on their sides,
-        // so the user can tell which ones they've already seen.
-        if (mesh.userData.isPinched) {
-            const goldRim = new THREE.Color(0x4a3500);
-            mesh.material[0].color.lerp(goldRim, 0.05);
-            mesh.material[1].color.lerp(goldRim, 0.05);
-            mesh.material[2].color.lerp(goldRim, 0.05);
-            mesh.material[3].color.lerp(goldRim, 0.05);
+        // Previously-inspected cards switch once to the shared gold-rim edge material
+        // (zero per-frame THREE.Color allocations).
+        const wantsPinchedRim = Boolean(ud.isPinched);
+        if (wantsPinchedRim !== Boolean(ud._pinchedRimApplied)) {
+            const rimMat = wantsPinchedRim ? _idleEdgePinchedMat : _idleEdgeMat;
+            mesh.material[0] = rimMat;
+            mesh.material[1] = rimMat;
+            mesh.material[2] = rimMat;
+            mesh.material[3] = rimMat;
+            ud._pinchedRimApplied = wantsPinchedRim;
         }
-    });
+    }
 }
 
 /**
  * OPEN → spread. Each cascade card flies off along its current diagonal
- * tilt and fades out, so the exit reads as the cascade dispersing.
+ * tilt and scales out, so the exit reads as the cascade dispersing.
  */
 function dismissIdleFan() {
     const group = idleCards[0] && idleCards[0].group;
@@ -208,19 +255,19 @@ function dismissIdleFan() {
             scene.remove(mesh);
         });
         idleCards = [];
+        _idleMeshCache = [];
     }, 1600);
 }
 
 /**
  * Project a cascade card's world position to screen pixel coords so the
- * floating label can follow it.
+ * floating label can follow it (reuses module-level _projVec, zero GC).
  */
 function projectToScreen(mesh) {
-    const pos = new THREE.Vector3();
-    mesh.getWorldPosition(pos);
-    pos.project(camera);
+    mesh.getWorldPosition(_projVec);
+    _projVec.project(camera);
     return {
-        x: (pos.x * 0.5 + 0.5) * window.innerWidth,
-        y: (-pos.y * 0.5 + 0.5) * window.innerHeight
+        x: (_projVec.x * 0.5 + 0.5) * window.innerWidth,
+        y: (-_projVec.y * 0.5 + 0.5) * window.innerHeight
     };
 }

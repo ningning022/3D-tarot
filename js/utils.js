@@ -37,7 +37,9 @@ function makeRoundedTexture(src, cardW, cardH, cornerR) {
     const tex = new THREE.Texture(canvas);
     tex.userData.keepCached = true;
     const img = new Image();
+    img.decoding = 'async';
     img.onload = () => { ctx.drawImage(img, 0, 0, cw, ch); tex.needsUpdate = true; };
+    img.onerror = () => console.warn("图片加载失败 / Failed: " + src);
     img.src = src;
     roundedTextureCache.set(cacheKey, tex);
     return tex;
@@ -64,7 +66,10 @@ function disposeMaterial(material) {
         material.forEach(disposeMaterial);
         return;
     }
-    if (material.map && !material.map.userData.keepCached) {
+    if (material.userData && material.userData.shared) {
+        return;
+    }
+    if (material.map && (!material.map.userData || !material.map.userData.keepCached)) {
         material.map.dispose();
     }
     material.dispose();
@@ -73,7 +78,9 @@ function disposeMaterial(material) {
 function disposeObject(object) {
     if (!object) return;
     object.traverse(child => {
-        if (child.geometry) child.geometry.dispose();
+        if (child.geometry && (!child.geometry.userData || !child.geometry.userData.shared)) {
+            child.geometry.dispose();
+        }
         if (child.material) disposeMaterial(child.material);
     });
 }

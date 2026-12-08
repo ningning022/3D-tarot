@@ -5,6 +5,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Akashic Tarot - Full 78-Card Deck</title>
+    <link rel="preconnect" href="https://unpkg.com" crossorigin>
+    <link rel="preload" as="image" href="image2/00.jpg">
     <script>
         // Anti-FOUC: set data-theme before stylesheets paint.
         (function () {
@@ -179,8 +181,7 @@
     <div id="canvas-container"></div>
 
     <script src="https://unpkg.com/three@0.158.0/build/three.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <!-- MediaPipe Hands & Camera Utils are lazy-loaded by js/mediapipe.js only when Camera Mode is activated -->
 
     <script src="js/theme.js"></script>
     <script src="js/interpret.js"></script>

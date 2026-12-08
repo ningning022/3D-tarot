@@ -597,6 +597,476 @@ class TestInterpretReadingStream(unittest.TestCase):
         self.assertEqual(row["content"], "部分回答")
         self.assertEqual(row["generation_status"], "partial")
 
+    def test_classification_steers_prompt_and_highlights_focus_topic(self):
+        chunks = [
+            {
+                "zh": "隐士",
+                "en": "The Hermit",
+                "orientation": "upright",
+                "imagery": "提灯独行",
+                "situations": {
+                    "relationship": "需要独处空间",
+                    "career": "适合沉淀专业能力",
+                },
+            }
+        ]
+        msgs = interpret_prompts.build_messages(
+            SAMPLE_CARDS,
+            "三张牌时间线",
+            language="zh",
+            question="我应该跳槽吗？",
+            retrieved_chunks=chunks,
+            classification={
+                "topic": "career",
+                "intent": "decision",
+                "tone": "anxious",
+            },
+        )
+        user_msg = msgs[-1]["content"]
+        self.assertIn("★ career（重点）: 适合沉淀专业能力", user_msg)
+        self.assertLess(
+            user_msg.index("★ career（重点）"),
+            user_msg.index("relationship: 需要独处空间"),
+        )
+        self.assertIn("【问题研判】主题：career｜意图：decision｜情绪：anxious", user_msg)
+
+    def test_openrouter_skips_local_ollama_classify_and_critique(self):
+        strategy = interpret_service.StrategyResult(
+            backend="openrouter",
+            model="qwen/qwen-2.5-72b-instruct",
+            url="https://openrouter.ai/api/v1",
+            api_key="sk-test",
+        )
+        with mock.patch.object(
+            interpret_service, "resolve_strategy", return_value=strategy
+        ), mock.patch.object(
+            interpret_service,
+            "stream_from_strategy",
+            return_value=iter(["云端解读内容"]),
+        ), mock.patch.object(
+            interpret_service.interpret_agent, "classify"
+        ) as mock_classify, mock.patch.object(
+            interpret_service.interpret_agent, "critique"
+        ) as mock_critique:
+            chunks = list(
+                interpret_service.interpret_reading_stream(
+                    self.conn,
+                    reading_id=self.reading_id,
+                    cards=SAMPLE_CARDS,
+                    template_name="三张牌时间线",
+                    question="我应该跳槽吗？",
+                    enable_rag=False,
+                    enable_agent=True,
+                )
+            )
+        self.assertEqual("".join(chunks), "云端解读内容")
+        mock_classify.assert_not_called()
+        mock_critique.assert_not_called()
+
+    def test_health_check_ttl_cache_and_invalidation(self):
+        interpret_service.clear_health_cache()
+        tags_body = json.dumps({"models": [{"name": "qwen2.5:7b"}]}).encode("utf-8")
+        with patch_urlopen(lambda call: FakeResponse([tags_body])) as calls:
+            first = interpret_service.check_ollama_health(
+                "http://localhost:11434", "qwen2.5:7b"
+            )
+            second = interpret_service.check_ollama_health(
+                "http://localhost:11434", "qwen2.5:7b"
+            )
+            self.assertEqual(first["status"], "ready")
+            self.assertEqual(second["status"], "ready")
+            self.assertEqual(len(calls), 1)
+
+            # Updating ollama_model invalidates the cache
+            interpret_service.set_setting(self.conn, "ollama_model", "qwen2.5:14b")
+            third = interpret_service.check_ollama_health(
+                "http://localhost:11434", "qwen2.5:7b"
+            )
+            self.assertEqual(third["status"], "ready")
+            self.assertEqual(len(calls), 2)
+        interpret_service.clear_health_cache()
+
+    def test_build_revision_messages_includes_issues_and_draft(self):
+        base = interpret_prompts.build_messages(
+            SAMPLE_CARDS, "三张牌时间线", language="zh", question="他怎么看我？"
+        )
+        revised = interpret_prompts.build_revision_messages(
+            base,
+            previous_answer="他肯定已经不喜欢你了。",
+            issues=["mind_reading", "fatalism"],
+            summary="断言了第三方内心",
+            language="zh",
+        )
+        self.assertEqual(revised[-2]["role"], "assistant")
+        self.assertEqual(revised[-2]["content"], "他肯定已经不喜欢你了。")
+        self.assertEqual(revised[-1]["role"], "user")
+        self.assertIn("mind_reading", revised[-1]["content"])
+        self.assertIn("fatalism", revised[-1]["content"])
+        self.assertIn("断言了第三方内心", revised[-1]["content"])
+
+    def test_critique_retry_loop_revises_and_persists_final_answer(self):
+        strategy = interpret_service.StrategyResult(
+            backend="ollama",
+            model="qwen2.5:7b",
+            url="http://localhost:11434",
+        )
+        captured_prompts: list[list[dict]] = []
+
+        def fake_stream(strat, messages):
+            captured_prompts.append(messages)
+            if len(captured_prompts) == 1:
+                yield "初稿：他肯定讨厌你。"
+            else:
+                yield "修订版："
+                yield "这三张牌映照的是你当下的不安与边界需求。"
+
+        clf_step = interpret_service.interpret_agent.AgentStep(
+            step="classify", model="qwen2.5:7b", duration_ms=10,
+            input_summary="q",
+            output={"topic": "relationship", "intent": "clarity", "tone": "anxious"},
+            ok=True,
+        )
+        crit_fail = (
+            interpret_service.interpret_agent.AgentStep(
+                step="critique", model="qwen2.5:7b", duration_ms=15,
+                input_summary="c1",
+                output={
+                    "score": 3,
+                    "issues": ["mind_reading"],
+                    "needs_retry": True,
+                    "summary": "存在读心断言",
+                },
+                ok=True,
+            ),
+            {
+                "score": 3,
+                "issues": ["mind_reading"],
+                "needs_retry": True,
+                "summary": "存在读心断言",
+            },
+        )
+        crit_pass = (
+            interpret_service.interpret_agent.AgentStep(
+                step="critique", model="qwen2.5:7b", duration_ms=12,
+                input_summary="c2",
+                output={
+                    "score": 9,
+                    "issues": [],
+                    "needs_retry": False,
+                    "summary": "边界清晰",
+                },
+                ok=True,
+            ),
+            {
+                "score": 9,
+                "issues": [],
+                "needs_retry": False,
+                "summary": "边界清晰",
+            },
+        )
+
+        with mock.patch.object(
+            interpret_service, "resolve_strategy", return_value=strategy
+        ), mock.patch.object(
+            interpret_service, "stream_from_strategy", side_effect=fake_stream
+        ), mock.patch.object(
+            interpret_service.interpret_agent,
+            "classify",
+            return_value=(clf_step, clf_step.output),
+        ), mock.patch.object(
+            interpret_service.interpret_agent,
+            "critique",
+            side_effect=[crit_fail, crit_pass],
+        ):
+            events = list(
+                interpret_service.interpret_reading_events(
+                    self.conn,
+                    reading_id=self.reading_id,
+                    cards=SAMPLE_CARDS,
+                    template_name="即时传讯",
+                    question="对方现在怎么看我？",
+                    enable_rag=False,
+                    enable_agent=True,
+                    max_retries=1,
+                    module_safety_rules=["mind_reading"],
+                )
+            )
+
+        self.assertEqual(len(captured_prompts), 2)
+        self.assertIn("mind_reading", captured_prompts[1][-1]["content"])
+
+        # Lazy reset arrives right before attempt 2 chunks
+        reset_idx = next(i for i, e in enumerate(events) if e.get("reset"))
+        self.assertEqual(events[reset_idx]["attempt"], 2)
+        self.assertEqual(events[reset_idx + 1], {"chunk": "修订版："})
+
+        # Persisted interpretation has the revised answer and clean safety flags
+        saved = interpret_service.load_interpretation(self.conn, self.reading_id)
+        self.assertEqual(
+            saved["content"],
+            "修订版：这三张牌映照的是你当下的不安与边界需求。",
+        )
+        self.assertEqual(saved["safety_flags"], [])
+        self.assertEqual(saved["generation_status"], "complete")
+
+        # Full 6-step trace recorded under a single trace_id
+        trace = interpret_service.interpret_agent.load_trace(self.conn, self.reading_id)
+        self.assertEqual(
+            [s["step"] for s in trace],
+            ["classify", "retrieve", "generate", "critique", "revise", "critique"],
+        )
+
+    def test_slop_detector_triggers_retry_even_when_critic_passes(self):
+        strategy = interpret_service.StrategyResult(
+            backend="ollama",
+            model="qwen2.5:7b",
+            url="http://localhost:11434",
+        )
+        calls = [0]
+
+        def fake_stream(strat, messages):
+            calls[0] += 1
+            if calls[0] == 1:
+                yield "作为 AI，重要的是你要相信直觉。"
+            else:
+                yield "隐士的灯笼指向内省，月亮的迷雾正在散开。"
+
+        clf_step = interpret_service.interpret_agent.AgentStep(
+            step="classify", model="qwen2.5:7b", duration_ms=5,
+            input_summary="q",
+            output={"topic": "growth", "intent": "clarity", "tone": "neutral"},
+            ok=True,
+        )
+        lenient_crit = (
+            interpret_service.interpret_agent.AgentStep(
+                step="critique", model="qwen2.5:7b", duration_ms=5,
+                input_summary="c",
+                output={"score": 8, "issues": [], "needs_retry": False, "summary": "ok"},
+                ok=True,
+            ),
+            {"score": 8, "issues": [], "needs_retry": False, "summary": "ok"},
+        )
+
+        with mock.patch.object(
+            interpret_service, "resolve_strategy", return_value=strategy
+        ), mock.patch.object(
+            interpret_service, "stream_from_strategy", side_effect=fake_stream
+        ), mock.patch.object(
+            interpret_service.interpret_agent,
+            "classify",
+            return_value=(clf_step, clf_step.output),
+        ), mock.patch.object(
+            interpret_service.interpret_agent,
+            "critique",
+            side_effect=[lenient_crit, lenient_crit],
+        ):
+            events = list(
+                interpret_service.interpret_reading_events(
+                    self.conn,
+                    reading_id=self.reading_id,
+                    cards=SAMPLE_CARDS,
+                    template_name="三张牌时间线",
+                    question="我该如何成长？",
+                    enable_rag=False,
+                    enable_agent=True,
+                    max_retries=1,
+                )
+            )
+
+        self.assertEqual(calls[0], 2)
+        self.assertTrue(any(e.get("reset") for e in events))
+        saved = interpret_service.load_interpretation(self.conn, self.reading_id)
+        self.assertEqual(saved["content"], "隐士的灯笼指向内省，月亮的迷雾正在散开。")
+
+    def test_revision_failure_gracefully_falls_back_to_draft_one(self):
+        strategy = interpret_service.StrategyResult(
+            backend="ollama",
+            model="qwen2.5:7b",
+            url="http://localhost:11434",
+        )
+        calls = [0]
+
+        def fake_stream(strat, messages):
+            calls[0] += 1
+            if calls[0] == 1:
+                yield "初稿虽不完美但可读。"
+            else:
+                raise interpret_service.InterpretBackendError("ollama OOM")
+
+        clf_step = interpret_service.interpret_agent.AgentStep(
+            step="classify", model="qwen2.5:7b", duration_ms=5,
+            input_summary="q",
+            output={"topic": "career", "intent": "decision", "tone": "neutral"},
+            ok=True,
+        )
+        crit_fail = (
+            interpret_service.interpret_agent.AgentStep(
+                step="critique", model="qwen2.5:7b", duration_ms=5,
+                input_summary="c",
+                output={"score": 4, "issues": ["too_short"], "needs_retry": True, "summary": "偏短"},
+                ok=True,
+            ),
+            {"score": 4, "issues": ["too_short"], "needs_retry": True, "summary": "偏短"},
+        )
+
+        with mock.patch.object(
+            interpret_service, "resolve_strategy", return_value=strategy
+        ), mock.patch.object(
+            interpret_service, "stream_from_strategy", side_effect=fake_stream
+        ), mock.patch.object(
+            interpret_service.interpret_agent,
+            "classify",
+            return_value=(clf_step, clf_step.output),
+        ), mock.patch.object(
+            interpret_service.interpret_agent, "critique", return_value=crit_fail
+        ):
+            events = list(
+                interpret_service.interpret_reading_events(
+                    self.conn,
+                    reading_id=self.reading_id,
+                    cards=SAMPLE_CARDS,
+                    template_name="三张牌时间线",
+                    question="我该不该换工作？",
+                    enable_rag=False,
+                    enable_agent=True,
+                    max_retries=1,
+                )
+            )
+
+        # Draft 1 was never wiped on screen (no reset event emitted)
+        self.assertFalse(any(e.get("reset") for e in events))
+        self.assertTrue(any(e.get("stage") == "fallback" for e in events))
+        saved = interpret_service.load_interpretation(self.conn, self.reading_id)
+        self.assertEqual(saved["content"], "初稿虽不完美但可读。")
+        self.assertEqual(saved["generation_status"], "complete")
+        trace = interpret_service.interpret_agent.load_trace(self.conn, self.reading_id)
+        self.assertEqual(
+            [s["step"] for s in trace],
+            ["classify", "retrieve", "generate", "critique", "revise", "fallback"],
+        )
+        self.assertFalse(trace[4]["ok"])
+
+    def test_runtime_ollama_to_openrouter_fallback_inside_loop(self):
+        interpret_service.set_setting(self.conn, "openrouter_api_key", "sk-live-fallback")
+        ollama_strategy = interpret_service.StrategyResult(
+            backend="ollama",
+            model="qwen2.5:7b",
+            url="http://localhost:11434",
+        )
+        backends_seen: list[str] = []
+
+        def fake_stream(strat, messages):
+            backends_seen.append(strat.backend)
+            if strat.backend == "ollama":
+                raise interpret_service.InterpretBackendError("connection reset")
+            yield "云端回退无缝接管。"
+
+        clf_step = interpret_service.interpret_agent.AgentStep(
+            step="classify", model="qwen2.5:7b", duration_ms=5,
+            input_summary="q",
+            output={"topic": "career", "intent": "clarity", "tone": "neutral"},
+            ok=True,
+        )
+
+        with mock.patch.object(
+            interpret_service, "resolve_strategy", return_value=ollama_strategy
+        ), mock.patch.object(
+            interpret_service, "stream_from_strategy", side_effect=fake_stream
+        ), mock.patch.object(
+            interpret_service.interpret_agent,
+            "classify",
+            return_value=(clf_step, clf_step.output),
+        ):
+            events = list(
+                interpret_service.interpret_reading_events(
+                    self.conn,
+                    reading_id=self.reading_id,
+                    cards=SAMPLE_CARDS,
+                    template_name="三张牌时间线",
+                    question="工作前景如何？",
+                    enable_rag=False,
+                    enable_agent=True,
+                    max_retries=1,
+                )
+            )
+
+        self.assertEqual(backends_seen, ["ollama", "openrouter"])
+        self.assertTrue(any(e.get("stage") == "fallback" for e in events))
+        chunks = [e["chunk"] for e in events if "chunk" in e]
+        self.assertEqual("".join(chunks), "云端回退无缝接管。")
+        saved = interpret_service.load_interpretation(self.conn, self.reading_id)
+        self.assertTrue(saved["model"].startswith("openrouter:"))
+        trace = interpret_service.interpret_agent.load_trace(self.conn, self.reading_id)
+        self.assertIn("fallback", [s["step"] for s in trace])
+
+    def test_classify_and_retrieve_run_in_parallel_preserving_trace_order(self):
+        import time
+
+        strategy = interpret_service.StrategyResult(
+            backend="ollama",
+            model="qwen2.5:7b",
+            url="http://localhost:11434",
+        )
+
+        def slow_classify(*args, **kwargs):
+            time.sleep(0.08)
+            step = interpret_service.interpret_agent.AgentStep(
+                step="classify", model="qwen2.5:7b", duration_ms=80,
+                input_summary="q",
+                output={"topic": "career", "intent": "decision", "tone": "curious"},
+                ok=True,
+            )
+            return step, step.output
+
+        def slow_retrieve(*args, **kwargs):
+            time.sleep(0.08)
+            return [{"card_id": 9, "zh": "隐士", "en": "The Hermit", "orientation": "upright", "imagery": "", "situations": {}, "keywords": [], "score": 0.9}], 80, "ready"
+
+        crit_pass = (
+            interpret_service.interpret_agent.AgentStep(
+                step="critique", model="qwen2.5:7b", duration_ms=5,
+                input_summary="c",
+                output={"score": 9, "issues": [], "needs_retry": False, "summary": "ok"},
+                ok=True,
+            ),
+            {"score": 9, "issues": [], "needs_retry": False, "summary": "ok"},
+        )
+
+        with mock.patch.object(
+            interpret_service, "resolve_strategy", return_value=strategy
+        ), mock.patch.object(
+            interpret_service.interpret_agent, "classify", side_effect=slow_classify
+        ), mock.patch.object(
+            interpret_service, "_retrieve_chunks", side_effect=slow_retrieve
+        ), mock.patch.object(
+            interpret_service, "stream_from_strategy", return_value=iter(["并行解读完成。"])
+        ), mock.patch.object(
+            interpret_service.interpret_agent, "critique", return_value=crit_pass
+        ):
+            t0 = time.perf_counter()
+            events = list(
+                interpret_service.interpret_reading_events(
+                    self.conn,
+                    reading_id=self.reading_id,
+                    cards=SAMPLE_CARDS,
+                    template_name="三张牌时间线",
+                    question="我应该跳槽吗？",
+                    enable_rag=True,
+                    enable_agent=True,
+                    max_retries=0,
+                )
+            )
+            elapsed = time.perf_counter() - t0
+
+        # Parallel execution must overlap the two 80ms sleeps (< 145ms vs >= 160ms serial)
+        self.assertLess(elapsed, 0.145)
+        self.assertEqual("".join(e["chunk"] for e in events if "chunk" in e), "并行解读完成。")
+        trace = interpret_service.interpret_agent.load_trace(self.conn, self.reading_id)
+        self.assertEqual(
+            [s["step"] for s in trace],
+            ["classify", "retrieve", "generate", "critique"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
