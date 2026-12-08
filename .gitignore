@@ -1,8 +1,9 @@
-# Runtime data
+# Runtime data & logs
 data/*.sqlite3
 data/*.sqlite3-shm
 data/*.sqlite3-wal
 data/*.sqlite3-journal
+data/*.log
 
 # Python caches
 __pycache__/
@@ -10,6 +11,7 @@ __pycache__/
 
 # Test/runtime scratch files
 tests/.tmp/
+tests/.tmp*
 .pytest_cache/
 
 # Browser-automation sweep snapshots (root-level scratch)
@@ -24,8 +26,17 @@ Thumbs.db
 *.swp
 *.swo
 
-# Local Git worktrees
+# Local Git worktrees & agent scratch
 .worktrees/
+.claude/worktrees/
+.superpowers/
+
+# Personal/local scratch outputs & duplicate root media archives
+output/
+tmp/
+*.7z
+/akashic-tour.mp4
+/1.png
 
 # Local environment files
 .env
